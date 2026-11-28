@@ -232,21 +232,28 @@ static int configure_port(struct tr_dpdk *d, uint16_t port, uint32_t mtu,
     conf.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
     uint64_t wanted = RTE_ETH_RSS_IP | RTE_ETH_RSS_TCP | RTE_ETH_RSS_UDP |
                       RTE_ETH_RSS_IPV6;
-    uint64_t rss_hf = wanted & info.flow_type_rss_offloads;
+    uint64_t rss_hf = 0; /* TEST: pretend the PMD advertises no RSS */
     if (nq > 1 && rss_hf != 0) {
         conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
         conf.rx_adv_conf.rss_conf.rss_hf = rss_hf;
         conf.rx_adv_conf.rss_conf.rss_key = NULL;
     } else {
-        /* virtio-net and some virtual PMDs advertise multiple queues but no
-         * RSS offloads.  Requesting RSS then fails with EINVAL.  Without
-         * RSS every packet lands on queue 0, so use a single RX queue. */
+        /* The device does not advertise RSS offloads (net_virtio without
+         * VIRTIO_NET_F_RSS, for example) but may still have several queue
+         * pairs: a virtio-net host backend (tun/tap multiqueue, which is what
+         * Proxmox VE sets up with `mq=on`) steers each flow to a queue with a
+         * symmetric hash, and every queue pair gets its own vhost thread.
+         * Requesting RSS here would fail with EINVAL, but the queues can still
+         * be used, so keep them and let the device/host do the steering.
+         * If the backend delivers everything to queue 0 the outcome is the
+         * same as a single queue, only with idle queues allocated. */
         conf.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
         conf.rx_adv_conf.rss_conf.rss_hf = 0;
-        nq = 1;
-        d->port_nq[port] = nq;
-        fprintf(stderr,
-                "port %u: RSS unsupported by PMD; using 1 RX queue\n", port);
+        if (nq > 1)
+            fprintf(stderr,
+                    "port %u: RSS not advertised; using %u queues and "
+                    "relying on device/host flow steering\n",
+                    port, nq);
     }
     if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM)
         conf.rxmode.offloads = RTE_ETH_RX_OFFLOAD_CHECKSUM;
