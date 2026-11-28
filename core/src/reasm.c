@@ -321,7 +321,7 @@ static int frag_plan4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
 }
 
 static void frag_hdr4(const uint8_t *pkt, const struct tr_frag_layout *l,
-                      uint8_t *dst)
+                      uint32_t id, uint8_t *dst)
 {
     uint32_t total = l->hdr_len + l->plen;
     uint16_t flags = (uint16_t)((l->more ? 0x2000u : 0u) | (l->off / 8));
@@ -330,6 +330,10 @@ static void frag_hdr4(const uint8_t *pkt, const struct tr_frag_layout *l,
     memcpy(dst, pkt, l->hdr_len);
     dst[2] = (uint8_t)(total >> 8);
     dst[3] = (uint8_t)total;
+    if (id) {
+        dst[4] = (uint8_t)(id >> 8);
+        dst[5] = (uint8_t)id;
+    }
     dst[6] = (uint8_t)(flags >> 8);
     dst[7] = (uint8_t)flags;
     dst[10] = 0;
@@ -412,7 +416,7 @@ int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
 
         if (!p)
             goto fail;
-        frag_hdr4(pkt, &plan[i], p);
+        frag_hdr4(pkt, &plan[i], 0, p);
         memcpy(p + plan[i].hdr_len, pkt + plan[i].hdr_len + plan[i].off,
                plan[i].plen);
         out[i].data = p;
@@ -472,7 +476,8 @@ static struct rte_mbuf *frag_mbuf(struct rte_mempool *mp, uint32_t len)
 }
 
 int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
-                   uint32_t mtu, struct rte_mbuf **out, int max_out)
+                   uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                   int max_out)
 {
     struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
     int n, i;
@@ -490,7 +495,7 @@ int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
 
         if (!m)
             goto fail;
-        frag_hdr4(pkt, &plan[i], rte_pktmbuf_mtod(m, uint8_t *));
+        frag_hdr4(pkt, &plan[i], id, rte_pktmbuf_mtod(m, uint8_t *));
         memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
                pkt + plan[i].hdr_len + plan[i].off, plan[i].plen);
         out[i] = m;

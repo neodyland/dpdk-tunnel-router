@@ -230,6 +230,9 @@ struct tr_engine {
     uint64_t tx_pending_bytes[TR_MAX_WORKERS][TR_MAX_IFACES];
     uint64_t tx_dirty[TR_MAX_WORKERS][TR_STATS_WORDS];
     struct tr_tx_acc tx_acc[TR_MAX_WORKERS];
+    /* Per-packet identifier used as the fragment ID of outer packets.  Only
+     * the owning worker touches it, so no atomic and no shared cache line. */
+    uint32_t frag_id[TR_MAX_WORKERS];
     struct tr_rt_cache4 rt_cache4[TR_MAX_WORKERS][TR_RT_CACHE4_SIZE];
     struct tr_rt_cache6 rt_cache6[TR_MAX_WORKERS][TR_RT_CACHE6_SIZE];
     /* Generation the per-worker route caches were filled for; a mismatch
@@ -1835,6 +1838,39 @@ static void send_outer_frame(struct tr_engine *e, int worker,
     resolve_and_send_at(e, worker, rt, under, next_hop, m);
 }
 
+/* Stable identifier for the flow inside the tunnel.  It becomes the outer
+ * IPv6 flow label, which RFC 6437 wants to be stable per flow so that an
+ * ECMP-hashing underlay keeps all packets of a flow on one path; a random
+ * value per packet (the previous behaviour) could reorder a single flow, and
+ * the PRNG it used was a shared atomic that every worker hammered. */
+static uint32_t tunnel_flow_id(const uint8_t *p, uint32_t len)
+{
+    uint32_t h = 2166136261u;
+    uint32_t i;
+
+    if (len < 14)
+        return 0;
+    /* Inner EtherType and, when present, the L3 addresses plus the protocol:
+     * coarse but stable per host pair, which is what the label needs. */
+    h = (h ^ ((uint32_t)p[12] << 8 | p[13])) * 16777619u;
+    if ((p[12] == 0x08 && p[13] == 0x00) && len >= 14 + 20) {
+        const uint8_t *ip = p + 14;
+        h = (h ^ ip[9]) * 16777619u;
+        for (i = 12; i < 20; i++)
+            h = (h ^ ip[i]) * 16777619u;
+    } else if (p[12] == 0x86 && p[13] == 0xdd && len >= 14 + 40) {
+        const uint8_t *ip = p + 14;
+        h = (h ^ ip[6]) * 16777619u;
+        for (i = 8; i < 40; i++)
+            h = (h ^ ip[i]) * 16777619u;
+    } else {
+        uint32_t n = len < 32 ? len : 32;
+        for (i = 0; i < n; i++)
+            h = (h ^ p[i]) * 16777619u;
+    }
+    return (h ^ (h >> 16)) & 0xfffffu;
+}
+
 static void tunnel_send(struct tr_engine *e, int worker,
                         struct tr_runtime *rt, int if_slot,
                         struct rte_mbuf *m)
@@ -1897,12 +1933,26 @@ static void tunnel_send(struct tr_engine *e, int worker,
     }
 
     mss_clamp_frame(e, worker, rt, t, under_slot, m);
-    tr_capture_tap(e->capture, if_slot, TR_CAP_TX, m);
+    /* Same per-burst capture gate as l2_emit(): skip the call entirely while
+     * no capture is running. */
+    if (pkt_capture_on(e, worker))
+        tr_capture_tap(e->capture, if_slot, TR_CAP_TX, m);
 
     memset(&flow, 0, sizeof(flow));
     flow.family = t->family;
     flow.hop_limit = 64;
-    flow.tunnel_id = tr_random_u32();
+    if (t->family == 4) {
+        /* IPv4 outer: the ID field must differ per packet, otherwise two
+         * packets of one flow could be reassembled into each other by a
+         * fragmenting router on the path.  Per-worker counter, no atomic. */
+        flow.tunnel_id = (worker >= 0 && worker < e->workers)
+                             ? ++e->frag_id[worker]
+                             : (uint32_t)++e->ping_id;
+    } else {
+        /* IPv6 outer: a stable Flow Label per inner flow (RFC 6437), so an
+         * ECMP-hashing underlay keeps all packets of a flow on one path. */
+        flow.tunnel_id = tunnel_flow_id(mtod(m), mlen(m));
+    }
     if (t->family == 4) {
         memcpy(flow.src, &src.u.v4, 4);
         memcpy(flow.dst, &t->remote.u.v4, 4);
@@ -1937,25 +1987,32 @@ static void tunnel_send(struct tr_engine *e, int worker,
      * The fragments are written straight into mbufs, so this path no longer
      * allocates from the heap or copies each fragment twice. */
     struct rte_mbuf *fmbufs[TR_FRAG_MAX_OUT];
+    uint32_t frag_id = 0;
     int nf;
+
+    /* Fragments of different packets must not share an identifier, otherwise
+     * the peer would mix them during reassembly. */
+    if (worker >= 0 && worker < e->workers)
+        frag_id = ++e->frag_id[worker];
+    else
+        frag_id = ++e->ping_id;
     if (t->family == 4)
-        nf = tr_frag4_mbufs(e->mp, mtod(m), len, under_mtu, fmbufs,
+        nf = tr_frag4_mbufs(e->mp, mtod(m), len, under_mtu, frag_id, fmbufs,
                             TR_FRAG_MAX_OUT);
     else
-        nf = tr_frag6_mbufs(e->mp, mtod(m), len, under_mtu, flow.tunnel_id,
-                            fmbufs, TR_FRAG_MAX_OUT);
+        nf = tr_frag6_mbufs(e->mp, mtod(m), len, under_mtu, frag_id, fmbufs,
+                            TR_FRAG_MAX_OUT);
     rte_pktmbuf_free(m);
     if (nf <= 0) {
         stats_drop_reason(e, worker, if_slot, TR_DROP_FRAG);
         return;
     }
-    for (int i = 0; i < nf; i++) {
-        if (if_slot_stats_valid(e, worker, if_slot))
-            atomic_fetch_add_explicit(&e->stats[if_slot][worker].frag_tx, 1,
-                                      memory_order_relaxed);
+    if (if_slot_stats_valid(e, worker, if_slot))
+        atomic_fetch_add_explicit(&e->stats[if_slot][worker].frag_tx,
+                                  (uint64_t)nf, memory_order_relaxed);
+    for (int i = 0; i < nf; i++)
         send_outer_frame(e, worker, rt, under_slot, fmbufs[i], &next_hop,
                          t->family);
-    }
 }
 
 static void engine_input_slot(struct tr_engine *e, int worker,
@@ -2444,7 +2501,10 @@ static __attribute__((noinline)) void forward4_fragment(
     /* Fragments are built directly in mbufs (no heap allocation, one copy).
      * The Ethernet header is prepended in place. */
     struct rte_mbuf *frag_m[TR_FRAG_MAX_OUT];
-    int nf = tr_frag4_mbufs(e->mp, ip, ip_len, egress->mtu, frag_m,
+    uint32_t frag_id = (worker >= 0 && worker < e->workers)
+                           ? ++e->frag_id[worker]
+                           : (uint32_t)++e->ping_id;
+    int nf = tr_frag4_mbufs(e->mp, ip, ip_len, egress->mtu, frag_id, frag_m,
                             TR_FRAG_MAX_OUT);
 
     if (nf <= 0) {

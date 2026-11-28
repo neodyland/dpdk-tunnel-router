@@ -1074,6 +1074,46 @@ static int test_tunnel_overlay(struct rte_mempool *mp, struct capture *cap)
     CHECK(re[14 + 9] == 1);
     CHECK(re[14 + 20] == 0);
     CHECK(memcmp(re + 14 + 16, &isrc.u.v4, 4) == 0);
+    /* The outer IPv6 flow label identifies the inner flow and must not change
+     * per packet: an ECMP-hashing underlay would otherwise reorder a single
+     * flow (RFC 6437). */
+    uint32_t label1 = (uint32_t)(rp[14 + 1] & 0x0f) << 16 |
+                      (uint32_t)rp[14 + 2] << 8 | rp[14 + 3];
+    capture_reset(cap);
+    struct rte_mbuf *echo_same =
+        build_ipv4(mp, tun_mac, peer_mac, &isrc, &idst, 64, 1, icmp,
+                   sizeof(icmp), 11);
+    CHECK(echo_same != NULL);
+    struct rte_mbuf *outer_same =
+        build_outer_etherip6(mp, eth0_mac, peer_mac, &peer6, &me6, echo_same);
+    CHECK(outer_same != NULL);
+    rte_pktmbuf_free(echo_same);
+    CHECK(tr_engine_input(e, 0, eth0, outer_same) == 0);
+    CHECK(cap->n == 1);
+    uint8_t *rp2 = mtod(cap->m[0]);
+    uint32_t label2 = (uint32_t)(rp2[14 + 1] & 0x0f) << 16 |
+                      (uint32_t)rp2[14 + 2] << 8 | rp2[14 + 3];
+    CHECK(label1 == label2);
+    CHECK(label1 != 0);
+    /* A different inner flow must get a different label. */
+    capture_reset(cap);
+    struct tr_ip other_src;
+    CHECK(tr_ip_parse("10.0.0.3", &other_src) == 0);
+    struct rte_mbuf *echo_other =
+        build_ipv4(mp, tun_mac, peer_mac, &other_src, &idst, 64, 1, icmp,
+                   sizeof(icmp), 12);
+    CHECK(echo_other != NULL);
+    struct rte_mbuf *outer_other =
+        build_outer_etherip6(mp, eth0_mac, peer_mac, &peer6, &me6, echo_other);
+    CHECK(outer_other != NULL);
+    rte_pktmbuf_free(echo_other);
+    CHECK(tr_engine_input(e, 0, eth0, outer_other) == 0);
+    CHECK(cap->n == 1);
+    uint8_t *rp3 = mtod(cap->m[0]);
+    uint32_t label3 = (uint32_t)(rp3[14 + 1] & 0x0f) << 16 |
+                      (uint32_t)rp3[14 + 2] << 8 | rp3[14 + 3];
+    CHECK(label3 != label1);
+    capture_reset(cap);
     /* The decapsulated packet is reported separately from fragment
      * reassembly: `decapped` counts tunnel decapsulation, `reassembled`
      * counts packets that arrived as fragments. */
@@ -2123,9 +2163,28 @@ static int test_frag_forward(struct rte_mempool *mp, struct capture *cap)
             free(out.data);
         }
     }
-    tr_reasm_fini(&reasm);
     CHECK(complete == 1);
     CHECK(seen == sizeof(payload));
+    /* A second fragmented packet must not reuse the identifier: the peer
+     * would otherwise mix fragments of different packets. */
+    uint16_t first_id = (uint16_t)(mtod(cap->m[0])[14 + 4] << 8 |
+                                   mtod(cap->m[0])[14 + 5]);
+    capture_reset(cap);
+    struct rte_mbuf *m2 = build_ipv4(mp, eth0_mac, host_mac, &src, &dst, 64, 17,
+                                     payload, sizeof(payload), 8);
+    CHECK(m2 != NULL);
+    mtod(m2)[14 + 6] = 0;
+    mtod(m2)[14 + 10] = 0;
+    mtod(m2)[14 + 11] = 0;
+    uint16_t ic2 = ip_checksum(mtod(m2) + 14, 20);
+    mtod(m2)[14 + 10] = (uint8_t)(ic2 >> 8);
+    mtod(m2)[14 + 11] = (uint8_t)ic2;
+    CHECK(tr_engine_input(e, 0, 0, m2) == 0);
+    CHECK(cap->n == 3);
+    uint16_t second_id = (uint16_t)(mtod(cap->m[0])[14 + 4] << 8 |
+                                    mtod(cap->m[0])[14 + 5]);
+    CHECK(second_id != first_id);
+    tr_reasm_fini(&reasm);
     capture_reset(cap);
     tr_engine_destroy(e);
     return 0;

@@ -21,6 +21,7 @@
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,8 +155,8 @@ static double run_new(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
 
         for (int i = 0; i < BENCH_TOTAL; i++) {
             int n = family == 4
-                        ? tr_frag4_mbufs(mp, pkt, len, UNDER_MTU, frags,
-                                         TR_FRAG_MAX_OUT)
+                        ? tr_frag4_mbufs(mp, pkt, len, UNDER_MTU, 0x4242,
+                                         frags, TR_FRAG_MAX_OUT)
                         : tr_frag6_mbufs(mp, pkt, len, UNDER_MTU, 0x1234,
                                          frags, TR_FRAG_MAX_OUT);
             if (n <= 0)
@@ -169,6 +170,52 @@ static double run_new(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
             best = cyc;
     }
     return best;
+}
+
+/* The tunnel path used to call tr_random_u32() for every packet; its state is
+ * a process-wide atomic, so all workers contend for one cache line.  Measure
+ * what that costs, single threaded and with four workers hammering it. */
+struct prng_arg {
+    int iters;
+    uint32_t sink;
+};
+
+static void *prng_thread(void *p)
+{
+    struct prng_arg *a = p;
+
+    for (int i = 0; i < a->iters; i++)
+        a->sink += tr_random_u32();
+    return NULL;
+}
+
+static void measure_prng(void)
+{
+    const int iters = 2000000;
+    struct prng_arg a = {.iters = iters, .sink = 0};
+    uint64_t t0 = tsc_read();
+
+    prng_thread(&a);
+    double single = (double)(tsc_read() - t0) / iters;
+
+    pthread_t th[4];
+    struct prng_arg args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].iters = iters / 4;
+        args[i].sink = 0;
+    }
+    t0 = tsc_read();
+    for (int i = 0; i < 4; i++)
+        pthread_create(&th[i], NULL, prng_thread, &args[i]);
+    for (int i = 0; i < 4; i++)
+        pthread_join(th[i], NULL);
+    double four = (double)(tsc_read() - t0) / iters;
+
+    printf("tr_random_u32() (removed from the tunnel path):\n");
+    printf("%-18s %8.1f cyc/call\n", "1 thread", single);
+    printf("%-18s %8.1f cyc/call  (sink %u)\n", "4 threads", four,
+           a.sink ^ args[0].sink ^ args[1].sink ^ args[2].sink ^ args[3].sink);
+    printf("\n");
 }
 
 int main(void)
@@ -196,6 +243,7 @@ int main(void)
 
     printf("underlay MTU %d, %d packets per round, best of %d rounds\n\n",
            UNDER_MTU, BENCH_TOTAL, BENCH_ROUNDS);
+    measure_prng();
 
     struct {
         const char *tag;

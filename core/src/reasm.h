@@ -93,7 +93,8 @@ int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
 struct rte_mempool;
 struct rte_mbuf;
 int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
-                   uint32_t mtu, struct rte_mbuf **out, int max_out);
+                   uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                   int max_out);
 int tr_frag6_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
                    uint32_t mtu, uint32_t id, struct rte_mbuf **out,
                    int max_out);
