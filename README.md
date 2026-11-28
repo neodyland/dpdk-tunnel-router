@@ -866,11 +866,13 @@ PMD が 1 キューペアしか提供していない（または RSS もホス�
 です（例: 800 Mbps で 4 ms 止まると約 400 KB = 300 パケットがリングに溜まる）。
 
 ```text
-port 0 if0 (net_ice): rx 1822295 tx 5469783 imissed 0 ierrors 0 oerrors 0 queues 3
+port 0 if0 (net_ice): rx 1822295 tx 5469783 imissed 0 ierrors 0 oerrors 0 queues 3 (2 active)
 worker 0: rx 4123456 pkts, peak 61000 pps, off-cpu max 49 us (stalls >=1ms 0, windows 412), rx-idle max 12 us at 41000 pps (gaps >=10ms 1)
 note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS unavailable?)
 ```
 
+- `queues N (M active)` … 設定したキューペア数と、実際にパケットを受けたキューの数。
+  分散はフロー単位なので、フローが少ないと `queues 4 (2 active)` のように偏ります。
 - `rx N pkts` / `peak N pps` … そのワーカー（＝そのキュー）が受信した合計と、
   1 秒窓での最大レート。マルチキュー時にフローがどのキューへ振り分けられているか
   （偏り）と、そもそも負荷が乗っていたかが分かります。`rx-idle n/a` は

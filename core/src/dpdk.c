@@ -670,15 +670,25 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
                                         memory_order_relaxed);
         if (rte_eth_dev_info_get((uint16_t)p, &info) == 0 && info.driver_name)
             drv = info.driver_name;
-        if (rte_eth_stats_get((uint16_t)p, &st) == 0)
+        if (rte_eth_stats_get((uint16_t)p, &st) == 0) {
+            /* "active" counts the worker queues that actually received
+             * something: the configured count says nothing about how many
+             * flows the device/host hashed onto each queue. */
+            int active = 0;
+            for (int w = 0; w < d->workers; w++) {
+                if (atomic_load_explicit(&d->rx_pkts[w],
+                                         memory_order_relaxed))
+                    active++;
+            }
             fprintf(f,
                     "port %d if%d (%s): rx %llu tx %llu imissed %llu "
-                    "ierrors %llu oerrors %llu queues %d\n",
+                    "ierrors %llu oerrors %llu queues %d (%d active)\n",
                     p, slot, drv, (unsigned long long)st.ipackets,
                     (unsigned long long)st.opackets,
                     (unsigned long long)st.imissed,
                     (unsigned long long)st.ierrors,
-                    (unsigned long long)st.oerrors, d->port_nq[p]);
+                    (unsigned long long)st.oerrors, d->port_nq[p], active);
+        }
     }
     /* Off-CPU time while the worker had packets to process.  Milliseconds
      * here mean the lcore was descheduled (oversubscribed CPU, CPU not
