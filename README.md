@@ -659,6 +659,10 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
   クリアします（エントリごとに世代を持つ代わりに、毎パケットの比較を 1 回に）
 - TX はワーカーごと・ポートごとに最大 32 パケットをバッチし、
   `rte_eth_tx_burst()` を 1 回で発行
+- Rust の EtherIP ドライバは IPv4 外側ヘッダをローカル配列で組み立ててから
+  1 回でコピーします（ゼロ埋め＋バラバラのバイト書き込みを回避）。実測
+  encap 37.5 → 30.0 cyc/pkt（1500 byte フレーム、best of 7 × 4 回の中央値）。
+  IPv6 側と checksum の 4 バイト畳み込みは同条件で改善しなかったため元のまま。
 - 制御プレーンの送信（ping / ARP / NDP / RA・RS / ICMP エラー）はワーカーの
   バッチに入れず、ポートごとに確保した専用 TX キューへ即時送信します。DPDK の
   TX キューは単一スレッドからしか駆動できないためで、PMD が余分なキューを
@@ -718,6 +722,13 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
 - TX checksum offload は全ポートが `RTE_ETH_TX_OFFLOAD_IPV4_CKSUM` を
   広告する場合のみ有効化します。RX checksum offload は VLAN タグを保持し、
   転送パスで L4 checksum を検証しないため有効化していません。
+
+Rust ドライバのマイクロベンチマーク（encap / decap の cyc/pkt）:
+
+```sh
+scripts/cargo.sh build --release --example driver_bench -p tunnel-driver
+./build/rust/release/examples/driver_bench
+```
 
 断片化のマイクロベンチマーク（underlay 1500 / overlay 9000 など）:
 

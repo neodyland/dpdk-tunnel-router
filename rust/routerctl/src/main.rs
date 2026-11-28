@@ -210,9 +210,15 @@ impl Client {
         }
         let mut body = vec![0u8; len];
         self.reader.read_exact(&mut body)?;
+        /* Take ownership of the body when it is valid UTF-8 (the normal case)
+         * instead of lossily decoding into a second allocation. */
+        let body = match String::from_utf8(body) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
         Ok(Response {
             ok: status == "OK",
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body,
         })
     }
 }

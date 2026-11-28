@@ -89,23 +89,25 @@ impl TunnelDriver for EtherIpDriver {
         match family {
             Family::V4 => {
                 let (src, dst) = flow.v4().ok_or(DriverError::UnsupportedFamily)?;
-                hdr[..20].fill(0);
-                hdr[0] = 0x45;
-                hdr[1] = (flow.dscp & 0x3f) << 2;
-                hdr[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-                hdr[4..6].copy_from_slice(&(flow.tunnel_id as u16).to_be_bytes());
-                hdr[6] = 0; // DF=0: the core fragments to the underlay MTU.
-                hdr[7] = 0;
-                hdr[8] = if flow.hop_limit == 0 {
+                /* Build the header in a local array: the compiler turns this
+                 * into a couple of wide stores instead of a zero fill plus a
+                 * dozen scattered byte writes. */
+                let mut h = [0u8; 20];
+                h[0] = 0x45;
+                h[1] = (flow.dscp & 0x3f) << 2;
+                h[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                h[4..6].copy_from_slice(&(flow.tunnel_id as u16).to_be_bytes());
+                h[8] = if flow.hop_limit == 0 {
                     64
                 } else {
                     flow.hop_limit
                 };
-                hdr[9] = IPPROTO_ETHERIP;
-                hdr[12..16].copy_from_slice(&src.octets());
-                hdr[16..20].copy_from_slice(&dst.octets());
-                let csum = checksum16(&hdr[..20]);
-                hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+                h[9] = IPPROTO_ETHERIP;
+                h[12..16].copy_from_slice(&src.octets());
+                h[16..20].copy_from_slice(&dst.octets());
+                let csum = checksum16(&h);
+                h[10..12].copy_from_slice(&csum.to_be_bytes());
+                hdr[..20].copy_from_slice(&h);
             }
             Family::V6 => {
                 let (src, dst) = flow.v6().ok_or(DriverError::UnsupportedFamily)?;
