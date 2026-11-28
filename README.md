@@ -851,7 +851,7 @@ RSS 非対応の PMD で 1 キューに縮退した状態で、その場合は�
 
 ```text
 port 0 if0 (net_ice): rx 1822295 tx 5469783 imissed 0 ierrors 0 oerrors 0 queues 3
-worker 0: off-cpu max 49 us (stalls >=1ms 0, windows 412), rx-idle max 12 us when loaded
+worker 0: off-cpu max 49 us (stalls >=1ms 0, windows 412), rx-idle max 12 us at 41000 pps (gaps >=10ms 1)
 note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS unavailable?)
 ```
 
@@ -860,9 +860,10 @@ note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS una
   **lcore のスケジューリング**の問題を示します。`windows` は測定した窓の数で、
   `n/a` はまだ 1 秒経過していない（起動直後）という意味です。負荷が無いときは
   0 µs になります（sleep 分は差し引かれるため）。
-- `rx-idle max … when loaded` … 1 秒の窓で 1000 パケット以上（≧1 kpps）流れていた
-  ときに観測した「パケットが 1 つも届かなかった最長時間」。**`off-cpu` との比較で
-  原因の層が分かれます。**
+- `rx-idle max … at N pps` … 1 秒の窓で 5 kpps 以上流れていたときに観測した
+  「パケットが 1 つも届かなかった最長時間」と、そのときのレート。
+  `(gaps >=10ms M)` は 10 ms 以上の空白が発生した窓の数です。
+  **`off-cpu` との比較で原因の層が分かれます。**
 
 | `off-cpu` | `rx-idle` | 意味 | 対処 |
 | --- | --- | --- | --- |
