@@ -1814,6 +1814,30 @@ static int if_slot_stats_valid(struct tr_engine *e, int worker, int if_slot)
            worker < TR_MAX_WORKERS;
 }
 
+/* One fragment whose next-hop MAC is already resolved: prepend the outer
+ * Ethernet header and hand it to the egress path without a second neighbour
+ * lookup. */
+static void send_outer_frame_mac(struct tr_engine *e, int worker,
+                                 struct tr_runtime *rt,
+                                 const struct tr_iface *under,
+                                 struct rte_mbuf *m, const uint8_t mac[6],
+                                 uint8_t family)
+{
+    uint8_t *p;
+
+    if (pkt_prepend(m, 14)) {
+        stats_drop_reason(e, worker, under->slot, TR_DROP_FRAG);
+        rte_pktmbuf_free(m);
+        return;
+    }
+    p = mtod(m);
+    memcpy(p, mac, 6);
+    memcpy(p + 6, under->mac, 6);
+    p[12] = family == 4 ? ETH_TYPE_IPV4 >> 8 : ETH_TYPE_IPV6 >> 8;
+    p[13] = family == 4 ? ETH_TYPE_IPV4 & 0xff : ETH_TYPE_IPV6 & 0xff;
+    l2_emit(e, worker, rt, under->slot, under, m);
+}
+
 static void send_outer_frame(struct tr_engine *e, int worker,
                              struct tr_runtime *rt, int under_slot,
                              struct rte_mbuf *m, const struct tr_ip *next_hop,
@@ -1984,10 +2008,13 @@ static void tunnel_send(struct tr_engine *e, int worker,
         return;
     }
     /* Overlay MTU exceeds the underlay MTU: fragment the outer packet.
-     * The fragments are written straight into mbufs, so this path no longer
-     * allocates from the heap or copies each fragment twice. */
+     * The fragments are written straight into mbufs and the first one reuses
+     * this mbuf in place, so the heap is not involved and the payload is
+     * copied once per additional fragment. */
     struct rte_mbuf *fmbufs[TR_FRAG_MAX_OUT];
-    uint32_t frag_id = 0;
+    uint32_t frag_id;
+    uint8_t next_mac[6];
+    bool resolved;
     int nf;
 
     /* Fragments of different packets must not share an identifier, otherwise
@@ -1995,24 +2022,34 @@ static void tunnel_send(struct tr_engine *e, int worker,
     if (worker >= 0 && worker < e->workers)
         frag_id = ++e->frag_id[worker];
     else
-        frag_id = ++e->ping_id;
+        frag_id = (uint32_t)++e->ping_id;
     if (t->family == 4)
-        nf = tr_frag4_mbufs(e->mp, mtod(m), len, under_mtu, frag_id, fmbufs,
-                            TR_FRAG_MAX_OUT);
+        nf = tr_frag4_mbufs_reuse(e->mp, m, under_mtu, frag_id, fmbufs,
+                                  TR_FRAG_MAX_OUT);
     else
-        nf = tr_frag6_mbufs(e->mp, mtod(m), len, under_mtu, frag_id, fmbufs,
-                            TR_FRAG_MAX_OUT);
-    rte_pktmbuf_free(m);
+        nf = tr_frag6_mbufs_reuse(e->mp, m, under_mtu, frag_id, fmbufs,
+                                  TR_FRAG_MAX_OUT);
     if (nf <= 0) {
         stats_drop_reason(e, worker, if_slot, TR_DROP_FRAG);
+        rte_pktmbuf_free(m);
         return;
     }
     if (if_slot_stats_valid(e, worker, if_slot))
         atomic_fetch_add_explicit(&e->stats[if_slot][worker].frag_tx,
                                   (uint64_t)nf, memory_order_relaxed);
-    for (int i = 0; i < nf; i++)
-        send_outer_frame(e, worker, rt, under_slot, fmbufs[i], &next_hop,
-                         t->family);
+    /* Resolve the next hop once for the whole packet instead of once per
+     * fragment; the unresolved case still goes through the queue and ARP/NDP
+     * request path fragment by fragment. */
+    resolved = neigh_lookup_cached(e, worker, rt, under_slot, &next_hop,
+                                  pkt_now(e, worker), next_mac, NULL) != 0;
+    for (int i = 0; i < nf; i++) {
+        if (resolved)
+            send_outer_frame_mac(e, worker, rt, under, fmbufs[i], next_mac,
+                                 t->family);
+        else
+            send_outer_frame(e, worker, rt, under_slot, fmbufs[i], &next_hop,
+                             t->family);
+    }
 }
 
 static void engine_input_slot(struct tr_engine *e, int worker,

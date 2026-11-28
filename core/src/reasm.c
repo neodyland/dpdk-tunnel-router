@@ -327,7 +327,8 @@ static void frag_hdr4(const uint8_t *pkt, const struct tr_frag_layout *l,
     uint16_t flags = (uint16_t)((l->more ? 0x2000u : 0u) | (l->off / 8));
     uint16_t csum;
 
-    memcpy(dst, pkt, l->hdr_len);
+    if (dst != pkt)
+        memcpy(dst, pkt, l->hdr_len);
     dst[2] = (uint8_t)(total >> 8);
     dst[3] = (uint8_t)total;
     if (id) {
@@ -379,24 +380,36 @@ static int frag_plan6(const uint8_t *pkt, uint32_t len, uint32_t mtu,
     return n;
 }
 
-static void frag_hdr6(const uint8_t *pkt, const struct tr_frag_layout *l,
-                      uint32_t id, uint8_t *dst)
+/* Turn a 40 byte IPv6 header at `hdr` into a fragment header sequence:
+ * the base header gets next-header 44 and the original next header plus the
+ * fragment fields are written at hdr + 40 (which must be free space). */
+static void frag_hdr6_apply(uint8_t *hdr, uint8_t next_header,
+                            uint32_t payload_len, uint32_t id, uint32_t off,
+                            bool more)
 {
-    uint32_t plen = 8 + l->plen;
-    uint16_t fo = (uint16_t)((l->more ? 1u : 0u) | ((l->off / 8) << 3));
+    uint8_t next = next_header;
+    uint32_t plen = 8 + payload_len;
+    uint16_t fo = (uint16_t)((more ? 1u : 0u) | ((off / 8) << 3));
 
-    memcpy(dst, pkt, 40);
-    dst[4] = (uint8_t)(plen >> 8);
-    dst[5] = (uint8_t)plen;
-    dst[6] = 44; /* fragment header */
-    dst[40] = pkt[6];
-    dst[41] = 0;
-    dst[42] = (uint8_t)(fo >> 8);
-    dst[43] = (uint8_t)fo;
-    dst[44] = (uint8_t)(id >> 24);
-    dst[45] = (uint8_t)(id >> 16);
-    dst[46] = (uint8_t)(id >> 8);
-    dst[47] = (uint8_t)id;
+    hdr[4] = (uint8_t)(plen >> 8);
+    hdr[5] = (uint8_t)plen;
+    hdr[6] = 44;
+    hdr[40] = next;
+    hdr[41] = 0;
+    hdr[42] = (uint8_t)(fo >> 8);
+    hdr[43] = (uint8_t)fo;
+    hdr[44] = (uint8_t)(id >> 24);
+    hdr[45] = (uint8_t)(id >> 16);
+    hdr[46] = (uint8_t)(id >> 8);
+    hdr[47] = (uint8_t)id;
+}
+
+static void frag_hdr6(const uint8_t *pkt, const struct tr_frag_layout *l,
+                      uint32_t id, uint8_t next_header, uint8_t *dst)
+{
+    if (dst != pkt)
+        memcpy(dst, pkt, 40);
+    frag_hdr6_apply(dst, next_header, l->plen, id, l->off, l->more);
 }
 
 int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
@@ -448,7 +461,7 @@ int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
 
         if (!p)
             goto fail;
-        frag_hdr6(pkt, &plan[i], id, p);
+        frag_hdr6(pkt, &plan[i], id, pkt[6], p);
         memcpy(p + plan[i].hdr_len, pkt + 40 + plan[i].off, plan[i].plen);
         out[i].data = p;
         out[i].len = flen;
@@ -529,7 +542,8 @@ int tr_frag6_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
 
         if (!m)
             goto fail;
-        frag_hdr6(pkt, &plan[i], id, rte_pktmbuf_mtod(m, uint8_t *));
+        frag_hdr6(pkt, &plan[i], id, pkt[6],
+                  rte_pktmbuf_mtod(m, uint8_t *));
         memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
                pkt + 40 + plan[i].off, plan[i].plen);
         out[i] = m;
@@ -539,4 +553,102 @@ fail:
     for (int j = 0; j < i; j++)
         rte_pktmbuf_free(out[j]);
     return -1;
+}
+
+/* Turn `first` into its own first fragment and only allocate the rest. */
+int tr_frag4_mbufs_reuse(struct rte_mempool *mp, struct rte_mbuf *first,
+                         uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                         int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    uint8_t *pkt;
+    uint32_t len, flen;
+    int n;
+
+    if (!mp || !first || !rte_pktmbuf_is_contiguous(first))
+        return -1;
+    pkt = rte_pktmbuf_mtod(first, uint8_t *);
+    len = rte_pktmbuf_pkt_len(first);
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    if (max_out < 1)
+        return -1;
+    n = frag_plan4(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    flen = plan[0].hdr_len + plan[0].plen;
+    frag_hdr4(pkt, &plan[0], id, pkt);
+    if (flen < len)
+        rte_pktmbuf_trim(first, (uint16_t)(len - flen));
+    out[0] = first;
+    for (int i = 1; i < n; i++) {
+        uint32_t fl = plan[i].hdr_len + plan[i].plen;
+        struct rte_mbuf *m = frag_mbuf(mp, fl);
+
+        if (!m) {
+            for (int j = 1; j < i; j++)
+                rte_pktmbuf_free(out[j]);
+            return -1;
+        }
+        frag_hdr4(pkt, &plan[i], id, rte_pktmbuf_mtod(m, uint8_t *));
+        memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
+               pkt + plan[i].hdr_len + plan[i].off, plan[i].plen);
+        out[i] = m;
+    }
+    return n;
+}
+
+int tr_frag6_mbufs_reuse(struct rte_mempool *mp, struct rte_mbuf *first,
+                         uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                         int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    uint8_t *pkt;
+    uint8_t next_header;
+    uint32_t len, flen;
+    int n;
+
+    if (!mp || !first || !rte_pktmbuf_is_contiguous(first))
+        return -1;
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    if (max_out < 1)
+        return -1;
+    pkt = rte_pktmbuf_mtod(first, uint8_t *);
+    len = rte_pktmbuf_pkt_len(first);
+    n = frag_plan6(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    if (!id)
+        id = tr_random_u32();
+    next_header = pkt[6];
+    /* Make room for the fragment header without moving the payload: prepend
+     * 8 bytes, shift the 40 byte base header into that space and put the
+     * fragment header where the base header used to be. */
+    if (!rte_pktmbuf_prepend(first, 8))
+        return -1;
+    pkt = rte_pktmbuf_mtod(first, uint8_t *);
+    memmove(pkt, pkt + 8, 40);
+    frag_hdr6_apply(pkt, next_header, plan[0].plen, id, 0, plan[0].more);
+    flen = 48 + plan[0].plen;
+    len += 8;
+    if (flen < len)
+        rte_pktmbuf_trim(first, (uint16_t)(len - flen));
+    out[0] = first;
+    for (int i = 1; i < n; i++) {
+        uint32_t fl = plan[i].hdr_len + plan[i].plen;
+        struct rte_mbuf *m = frag_mbuf(mp, fl);
+
+        if (!m) {
+            for (int j = 1; j < i; j++)
+                rte_pktmbuf_free(out[j]);
+            return -1;
+        }
+        frag_hdr6(pkt, &plan[i], id, next_header,
+                  rte_pktmbuf_mtod(m, uint8_t *));
+        memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
+               pkt + plan[i].hdr_len + plan[i].off, plan[i].plen);
+        out[i] = m;
+    }
+    return n;
 }

@@ -144,6 +144,54 @@ static double run_old(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
     return best;
 }
 
+/* Zero-copy variant: the first fragment reuses the mbuf that holds the packet,
+ * which is what the engine has (the encapsulated packet already lives in one).
+ * Each iteration restores the header bytes and lengths that fragmentation
+ * rewrites, so no staging copy is measured. */
+static double run_reuse(struct rte_mempool *mp, const uint8_t *pkt,
+                        uint32_t len, int family, uint32_t *frags_out)
+{
+    struct rte_mbuf *first = rte_pktmbuf_alloc(mp);
+    struct rte_mbuf *frags[TR_FRAG_MAX_OUT];
+    uint8_t *data;
+    double best = 0;
+
+    if (!first || !rte_pktmbuf_append(first, (uint16_t)len))
+        return -1;
+    data = rte_pktmbuf_mtod(first, uint8_t *);
+    memcpy(data, pkt, len);
+    for (int r = 0; r < BENCH_ROUNDS; r++) {
+        uint64_t t0 = tsc_read();
+
+        for (int i = 0; i < BENCH_TOTAL; i++) {
+            int n;
+
+            /* Put the packet back: only the header area and the lengths that
+             * the in-place transform touched have to be restored. */
+            rte_pktmbuf_reset(first);
+            first->pkt_len = len;
+            first->data_len = (uint16_t)(len < 56 ? len : 56);
+            memcpy(rte_pktmbuf_mtod(first, uint8_t *), pkt, len < 56 ? len : 56);
+            first->data_len = (uint16_t)len;
+            n = family == 4
+                    ? tr_frag4_mbufs_reuse(mp, first, UNDER_MTU, 0x4242, frags,
+                                           TR_FRAG_MAX_OUT)
+                    : tr_frag6_mbufs_reuse(mp, first, UNDER_MTU, 0x4242, frags,
+                                           TR_FRAG_MAX_OUT);
+            if (n <= 0)
+                return -1;
+            *frags_out = (uint32_t)n;
+            for (int j = 1; j < n; j++)
+                rte_pktmbuf_free(frags[j]);
+        }
+        double cyc = (double)(tsc_read() - t0) / BENCH_TOTAL;
+        if (best == 0 || cyc < best)
+            best = cyc;
+    }
+    rte_pktmbuf_free(first);
+    return best;
+}
+
 static double run_new(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
                       int family, uint32_t *frags_out)
 {
@@ -272,8 +320,16 @@ int main(void)
         report(tag, frags, old_cyc);
         snprintf(tag, sizeof(tag), "%s new", cases[i].tag);
         report(tag, nf, new_cyc);
-        printf("%-18s %8.1f%% faster\n", "  delta",
+        uint32_t nf2 = 0;
+        double reuse_cyc = run_reuse(mp, cases[i].pkt, cases[i].len,
+                                     cases[i].family, &nf2);
+        double reuse_net = reuse_cyc;
+        snprintf(tag, sizeof(tag), "%s reuse", cases[i].tag);
+        report(tag, nf2, reuse_net);
+        printf("%-18s %8.1f%% faster (vs old)\n", "  delta",
                100.0 * (old_cyc - new_cyc) / old_cyc);
+        printf("%-18s %8.1f%% faster (vs new)\n", "  reuse",
+               100.0 * (new_cyc - reuse_net) / new_cyc);
         printf("\n");
     }
 

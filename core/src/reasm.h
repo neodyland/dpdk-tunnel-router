@@ -99,4 +99,17 @@ int tr_frag6_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
                    uint32_t mtu, uint32_t id, struct rte_mbuf **out,
                    int max_out);
 
+/* Same, but `first` (whose data area holds the packet) becomes the first
+ * fragment in place: no allocation and no copy for it.  On success out[0] is
+ * `first` and the caller must not free it separately; on -1 `first` is left
+ * for the caller to discard and any allocated fragments have been freed.
+ * IPv6 needs 8 spare payload bytes for the fragment header, so the first
+ * fragment carries that much less and the next one starts 8 bytes earlier. */
+int tr_frag4_mbufs_reuse(struct rte_mempool *mp, struct rte_mbuf *first,
+                         uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                         int max_out);
+int tr_frag6_mbufs_reuse(struct rte_mempool *mp, struct rte_mbuf *first,
+                         uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                         int max_out);
+
 #endif
