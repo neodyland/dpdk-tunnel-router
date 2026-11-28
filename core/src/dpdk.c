@@ -54,6 +54,12 @@ struct tr_dpdk {
      * negligible. */
     _Atomic uint64_t offcpu_max_us[TR_MAX_WORKERS];
     _Atomic uint64_t offcpu_stalls[TR_MAX_WORKERS]; /* >= 1 ms off-CPU */
+    _Atomic uint64_t offcpu_windows[TR_MAX_WORKERS]; /* completed measurements */
+    /* Longest interval with no packet while a flow was still active.  With
+     * net_virtio this separates "our lcore did not run" (off-cpu) from "the
+     * packets were not delivered into the guest ring" (vhost/host side or the
+     * upstream queue), which look identical from a latency graph. */
+    _Atomic uint64_t rx_gap_max_us[TR_MAX_WORKERS];
     struct tr_tx_batch tx[TR_MAX_WORKERS][TR_PORT_MAX];
     bool started;
     int lcores[TR_MAX_WORKERS];
@@ -360,6 +366,8 @@ struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,
     for (int i = 0; i < TR_MAX_WORKERS; i++) {
         atomic_store(&d->offcpu_max_us[i], 0);
         atomic_store(&d->offcpu_stalls[i], 0);
+        atomic_store(&d->offcpu_windows[i], 0);
+        atomic_store(&d->rx_gap_max_us[i], 0);
     }
     for (int i = 0; i < TR_PORT_MAX; i++) {
         atomic_store(&d->port_slot[i], -1);
@@ -425,6 +433,12 @@ static inline uint64_t thread_cpu_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* An off-CPU window closes after this many busy iterations or after this much
+ * wall time, whichever comes first: sparse traffic must still produce a
+ * measurement instead of never completing a window. */
+#define TR_OFFCPU_WINDOW_ITERS 64
+#define TR_OFFCPU_WINDOW_MS 8
+
 static int worker_main(void *arg)
 {
     struct worker_arg *wa = arg;
@@ -434,10 +448,12 @@ static int worker_main(void *arg)
     unsigned idle_loops = 0;
     const uint64_t tsc_hz = rte_get_tsc_hz();
     const uint64_t measure_after = rte_rdtsc() + tsc_hz; /* skip warm-up */
+    const uint64_t win_cycles = tsc_hz / (1000 / TR_OFFCPU_WINDOW_MS);
     uint64_t win_start_tsc = rte_rdtsc();
     uint64_t win_start_cpu = thread_cpu_ns();
     unsigned win_iters = 0;
     bool in_window = false;
+    uint64_t last_rx_tsc = 0;
 
     while (!atomic_load_explicit(&d->stop, memory_order_relaxed)) {
         bool did_work = false;
@@ -456,10 +472,24 @@ static int worker_main(void *arg)
                 continue;
             did_work = true;
             idle_loops = 0;
+            last_rx_tsc = rte_rdtsc();
             tr_engine_input_burst(d->engine, worker, if_slot, bufs, n);
             tx_flush_all(d, worker);
         }
         if (!did_work) {
+            /* A gap only counts while a flow is still active (last packet less
+             * than 100 ms ago); otherwise idle time would dominate. */
+            if (last_rx_tsc && tsc_hz) {
+                uint64_t now_tsc = rte_rdtsc();
+                uint64_t since = now_tsc - last_rx_tsc;
+                if (since < tsc_hz / 10) {
+                    uint64_t gap_us = since / (tsc_hz / 1000000);
+                    if (gap_us > atomic_load_explicit(&d->rx_gap_max_us[worker],
+                                                     memory_order_relaxed))
+                        atomic_store_explicit(&d->rx_gap_max_us[worker],
+                                              gap_us, memory_order_relaxed);
+                }
+            }
             /* Drop a partial window: otherwise the time the worker spent idle
              * (up to 20 us per sleep) would be counted as off-CPU time. */
             in_window = false;
@@ -476,14 +506,19 @@ static int worker_main(void *arg)
             win_start_cpu = thread_cpu_ns();
             win_iters = 0;
         }
-        /* Account off-CPU time over a window of 64 busy iterations. */
-        if (++win_iters >= 64) {
+        /* Account off-CPU time over a short window of busy iterations. */
+        if (++win_iters >= TR_OFFCPU_WINDOW_ITERS ||
+            rte_rdtsc() - win_start_tsc >= win_cycles) {
             uint64_t now_tsc = rte_rdtsc();
             uint64_t wall_ns = tsc_hz
                                    ? (now_tsc - win_start_tsc) * 1000000000ull /
                                          tsc_hz
                                    : 0;
             uint64_t cpu_ns = thread_cpu_ns() - win_start_cpu;
+            if (now_tsc > measure_after) {
+                atomic_fetch_add_explicit(&d->offcpu_windows[worker], 1,
+                                          memory_order_relaxed);
+            }
             if (now_tsc > measure_after && wall_ns > cpu_ns) {
                 uint64_t off_us = (wall_ns - cpu_ns) / 1000;
                 if (off_us > atomic_load_explicit(&d->offcpu_max_us[worker],
@@ -589,13 +624,44 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
      * here mean the lcore was descheduled (oversubscribed CPU, CPU not
      * isolated, busy hypervisor neighbour): that is what turns into latency
      * while the NIC rings absorb the backlog, without any drop being counted. */
-    for (int w = 0; w < d->workers; w++)
-        fprintf(f,
-                "worker %d: off-cpu max %llu us, stalls >=1ms %llu\n", w,
-                (unsigned long long)atomic_load_explicit(&d->offcpu_max_us[w],
-                                                         memory_order_relaxed),
-                (unsigned long long)atomic_load_explicit(
-                    &d->offcpu_stalls[w], memory_order_relaxed));
+    for (int w = 0; w < d->workers; w++) {
+        uint64_t windows = atomic_load_explicit(&d->offcpu_windows[w],
+                                                memory_order_relaxed);
+        uint64_t max_us = atomic_load_explicit(&d->offcpu_max_us[w],
+                                              memory_order_relaxed);
+        uint64_t stalls = atomic_load_explicit(&d->offcpu_stalls[w],
+                                              memory_order_relaxed);
+        uint64_t rx_gap = atomic_load_explicit(&d->rx_gap_max_us[w],
+                                              memory_order_relaxed);
+        if (windows == 0)
+            fprintf(f, "worker %d: off-cpu n/a (no busy window measured "
+                       "yet), rx-idle max %llu us\n", w,
+                    (unsigned long long)rx_gap);
+        else
+            fprintf(f,
+                    "worker %d: off-cpu max %llu us, stalls >=1ms %llu "
+                    "(windows %llu), rx-idle max %llu us\n",
+                    w, (unsigned long long)max_us,
+                    (unsigned long long)stalls, (unsigned long long)windows,
+                    (unsigned long long)rx_gap);
+    }
+    /* With one queue per port only worker 0 can receive: the other workers
+     * idle and the whole data plane runs on a single lcore. */
+    if (d->workers > 1) {
+        int minq = 0;
+        for (int p = 0; p < d->nports; p++) {
+            if (atomic_load_explicit(&d->port_slot[p],
+                                     memory_order_relaxed) < 0)
+                continue;
+            if (d->port_nq[p] > 0 && (minq == 0 || d->port_nq[p] < minq))
+                minq = d->port_nq[p];
+        }
+        if (minq > 0 && minq < d->workers)
+            fprintf(f,
+                    "note: %d RX/TX queue(s) per port, so only %d of %d "
+                    "workers receive traffic (RSS unavailable?)\n",
+                    minq, minq, d->workers);
+    }
     fclose(f);
     *out = buf;
     return 0;

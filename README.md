@@ -851,11 +851,27 @@ RSS 非対応の PMD で 1 キューに縮退した状態で、その場合は�
 
 ```text
 port 0 if0 (net_ice): rx 1822295 tx 5469783 imissed 0 ierrors 0 oerrors 0 queues 3
-worker 0: off-cpu max 49 us, stalls >=1ms 0
+worker 0: off-cpu max 49 us, stalls >=1ms 0 (windows 8210), rx-idle max 12 us
+note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS unavailable?)
 ```
 
-`off-cpu max` が µs 級で `stalls >=1ms` が 0 のままなら、ルーターは詰まっていません。
-ms 級が出る場合は CPU の隔離が必要です。
+- `off-cpu max` / `stalls >=1ms` … 仕事があるのに実行されていなかった時間。
+  データプレーンの処理ではなく **lcore のスケジューリング**の問題を示します。
+  `windows` は測定回数で、`n/a` は「まだ負荷が無く測れていない」の意味です。
+- `rx-idle max` … フローが流れている最中に、パケットが 1 つも届かなかった最長時間。
+  **`off-cpu` との比較で原因の層が分かれます。**
+
+| `off-cpu` | `rx-idle` | 意味 | 対処 |
+| --- | --- | --- | --- |
+| ms 級 | `off-cpu` と同程度 | ゲストのワーカー lcore が止められている | CPU 隔離・vCPU 確保・SMT 分離 |
+| µs 級 | ms 級 | パケットがゲストのリングに届いていない（vhost/ホスト側、または上流のキュー） | ホストの vhost スレッド配置と steal、上流・対向を確認 |
+| µs 級 | µs 級 | ゲストのデータプレーンは健全 | 上流 / トンネル対向 / ホスト側 |
+
+`note:` は RSS が使えずキュー数がワーカー数より少ない場合に出ます（`net_virtio` は
+RSS を広告しないため 1 キューに縮退し、**`--workers N` のうち 1 つだけが受信**します）。
+また `net_virtio` は `imissed` / `oerrors` を実装していないため、これらが 0 でも
+「ドロップが無い」証明にはなりません。エンジン側の `tx-full` / `drops` と、
+上の 2 つの計器で判断してください。
 
 - カーネル: `isolcpus=` / `nohz_full=` / `rcu_nocbs=` でワーカー用コアを隔離し、
   `taskset` か `--lcores` でそのコアに固定する
