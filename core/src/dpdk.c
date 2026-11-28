@@ -662,14 +662,23 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
     if (!f)
         return -1;
     fprintf(f, "workers %d, DPDK ports %d\n", d->workers, d->nports);
+    int offered = 0;   /* queue pairs the device offers */
+    int configured = 0; /* queue pairs actually configured */
     for (int p = 0; p < d->nports; p++) {
         struct rte_eth_stats st;
         struct rte_eth_dev_info info;
         const char *drv = "?";
         int slot = atomic_load_explicit(&d->port_slot[p],
                                         memory_order_relaxed);
-        if (rte_eth_dev_info_get((uint16_t)p, &info) == 0 && info.driver_name)
-            drv = info.driver_name;
+        if (rte_eth_dev_info_get((uint16_t)p, &info) == 0) {
+            int pairs = TR_MIN(info.max_rx_queues, info.max_tx_queues);
+            if (pairs > offered)
+                offered = pairs;
+            if (info.driver_name)
+                drv = info.driver_name;
+        }
+        if (d->port_nq[p] > configured)
+            configured = d->port_nq[p];
         if (rte_eth_stats_get((uint16_t)p, &st) == 0) {
             /* "active" counts the worker queues that actually received
              * something: the configured count says nothing about how many
@@ -689,6 +698,20 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
                     (unsigned long long)st.ierrors,
                     (unsigned long long)st.oerrors, d->port_nq[p], active);
         }
+    }
+    /* One queue per worker: more queues than workers would never be polled,
+     * and the RX rings are filled from the mbuf pool.  Say which limit applied
+     * instead of leaving "I configured 12, why 4?" to guesswork. */
+    if (offered > 0 && configured > 0) {
+        int want = TR_MIN(d->workers, offered);
+        if (want > configured)
+            fprintf(f, "note: mbuf pool of %u allows %d of %d queue pairs; "
+                       "raise TR_POOL_SIZE to use more\n",
+                    d->mp ? d->mp->size : 0, configured, want);
+        else if (offered > d->workers)
+            fprintf(f, "note: device offers %d queue pairs, %d used (one per "
+                       "worker; raise --workers to use more)\n",
+                    offered, configured);
     }
     /* Off-CPU time while the worker had packets to process.  Milliseconds
      * here mean the lcore was descheduled (oversubscribed CPU, CPU not

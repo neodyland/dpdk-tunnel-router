@@ -873,6 +873,18 @@ note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS una
 
 - `queues N (M active)` … 設定したキューペア数と、実際にパケットを受けたキューの数。
   分散はフロー単位なので、フローが少ないと `queues 4 (2 active)` のように偏ります。
+  キューペア数は `min(--workers, PMD が提供するペア数, mbuf プール上限)` で、
+  **ワーカー 1 つにつき 1 本**です（ホスト側で `queues=12` にしても `--workers 4`
+  なら 4 本）。差がある場合は `show status` が理由を注記します:
+
+  ```text
+  note: device offers 12 queue pairs, 4 used (one per worker; raise --workers to use more)
+  note: mbuf pool of 8192 allows 4 of 7 queue pairs; raise TR_POOL_SIZE to use more
+  ```
+
+  RX リングは 1 本あたり 512 記述子を mbuf プールから消費するため、キューを増やす
+  ときは `core/src/main.c` の `TR_POOL_SIZE`（既定 8192）も増やしてください
+  （2 ポート × 12 キュー × 512 = 12288 個、半分余裕を見て 24576 以上）。
 - `rx N pkts` / `peak N pps` … そのワーカー（＝そのキュー）が受信した合計と、
   1 秒窓での最大レート。マルチキュー時にフローがどのキューへ振り分けられているか
   （偏り）と、そもそも負荷が乗っていたかが分かります。`rx-idle n/a` は
