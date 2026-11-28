@@ -215,6 +215,20 @@ static int configure_port(struct tr_dpdk *d, uint16_t port, uint32_t mtu,
         nq = info.max_rx_queues;
     if (info.max_tx_queues < nq)
         nq = info.max_tx_queues;
+    /* Every RX queue pre-fills its ring from the shared mbuf pool, so the
+     * pool size bounds the usable queue count.  Keep at least half of the
+     * pool for the data plane itself. */
+    if (d->mp && d->mp->size && d->nports > 0) {
+        unsigned room = d->mp->size / 2u / (unsigned)d->nports / TR_RX_DESC;
+        if (room == 0)
+            room = 1;
+        if (nq > room) {
+            fprintf(stderr,
+                    "port %u: %u queues (mbuf pool of %u allows %u)\n",
+                    port, nq, d->mp->size, room);
+            nq = (uint16_t)room;
+        }
+    }
     if (nq == 0) {
         snprintf(err, errlen, "port %u has no queues", port);
         return -1;
@@ -232,7 +246,7 @@ static int configure_port(struct tr_dpdk *d, uint16_t port, uint32_t mtu,
     conf.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
     uint64_t wanted = RTE_ETH_RSS_IP | RTE_ETH_RSS_TCP | RTE_ETH_RSS_UDP |
                       RTE_ETH_RSS_IPV6;
-    uint64_t rss_hf = 0; /* TEST: pretend the PMD advertises no RSS */
+    uint64_t rss_hf = wanted & info.flow_type_rss_offloads;
     if (nq > 1 && rss_hf != 0) {
         conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
         conf.rx_adv_conf.rss_conf.rss_hf = rss_hf;
