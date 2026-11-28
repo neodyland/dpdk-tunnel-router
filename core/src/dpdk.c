@@ -63,6 +63,7 @@ struct tr_dpdk {
     _Atomic uint64_t rx_gap_max_pps[TR_MAX_WORKERS]; /* rate of that window */
     _Atomic uint64_t rx_gap_events[TR_MAX_WORKERS]; /* windows with >=10 ms */
     _Atomic uint64_t loaded_windows[TR_MAX_WORKERS];
+    _Atomic uint64_t rx_pkts[TR_MAX_WORKERS]; /* per-queue distribution */
     struct tr_tx_batch tx[TR_MAX_WORKERS][TR_PORT_MAX];
     bool started;
     int lcores[TR_MAX_WORKERS];
@@ -395,6 +396,7 @@ struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,
         atomic_store(&d->rx_gap_max_pps[i], 0);
         atomic_store(&d->rx_gap_events[i], 0);
         atomic_store(&d->loaded_windows[i], 0);
+        atomic_store(&d->rx_pkts[i], 0);
     }
     for (int i = 0; i < TR_PORT_MAX; i++) {
         atomic_store(&d->port_slot[i], -1);
@@ -546,6 +548,8 @@ static int worker_main(void *arg)
         uint64_t off_ns = 0;
         if (wall_ns > cpu_ns + win_sleep_ns)
             off_ns = wall_ns - cpu_ns - win_sleep_ns;
+        atomic_fetch_add_explicit(&d->rx_pkts[worker], win_pkts,
+                                  memory_order_relaxed);
         if (now_tsc > measure_after) {
             uint64_t off_us = off_ns / 1000;
             atomic_fetch_add_explicit(&d->offcpu_windows[worker], 1,
@@ -683,26 +687,33 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
                                                  memory_order_relaxed);
         uint64_t loaded = atomic_load_explicit(&d->loaded_windows[w],
                                               memory_order_relaxed);
+        uint64_t pkts = atomic_load_explicit(&d->rx_pkts[w],
+                                            memory_order_relaxed);
         if (windows == 0)
             fprintf(f, "worker %d: off-cpu n/a (no window measured yet), "
                        "rx-idle n/a\n", w);
         else if (loaded == 0)
-            fprintf(f, "worker %d: off-cpu max %llu us (stalls >=1ms %llu, "
-                       "windows %llu), rx-idle n/a (no loaded window)\n",
-                    w, (unsigned long long)max_us,
+            fprintf(f, "worker %d: rx %llu pkts, off-cpu max %llu us "
+                       "(stalls >=1ms %llu, windows %llu), rx-idle n/a "
+                       "(no loaded window)\n",
+                    w, (unsigned long long)pkts,
+                    (unsigned long long)max_us,
                     (unsigned long long)stalls, (unsigned long long)windows);
         else if (rx_gap == 0)
-            fprintf(f, "worker %d: off-cpu max %llu us (stalls >=1ms %llu, "
-                       "windows %llu), rx-idle 0 us (loaded %llu windows)\n",
-                    w, (unsigned long long)max_us,
+            fprintf(f, "worker %d: rx %llu pkts, off-cpu max %llu us "
+                       "(stalls >=1ms %llu, windows %llu), rx-idle 0 us "
+                       "(loaded %llu windows)\n",
+                    w, (unsigned long long)pkts,
+                    (unsigned long long)max_us,
                     (unsigned long long)stalls, (unsigned long long)windows,
                     (unsigned long long)loaded);
         else
             fprintf(f,
-                    "worker %d: off-cpu max %llu us (stalls >=1ms %llu, "
-                    "windows %llu), rx-idle max %llu us at %llu pps "
-                    "(gaps >=10ms %llu)\n",
-                    w, (unsigned long long)max_us,
+                    "worker %d: rx %llu pkts, off-cpu max %llu us "
+                    "(stalls >=1ms %llu, windows %llu), rx-idle max %llu us "
+                    "at %llu pps (gaps >=10ms %llu)\n",
+                    w, (unsigned long long)pkts,
+                    (unsigned long long)max_us,
                     (unsigned long long)stalls, (unsigned long long)windows,
                     (unsigned long long)rx_gap, (unsigned long long)rx_pps,
                     (unsigned long long)rx_events);
