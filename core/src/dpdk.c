@@ -435,6 +435,24 @@ int tr_dpdk_start(struct tr_dpdk *d, char *err, size_t errlen)
     }
     tr_engine_set_tx_ipv4_cksum(d->engine, all_tx_ipv4_cksum);
     tr_dpdk_refresh(d);
+
+    /* One worker per queue: a worker without a queue has nothing to poll, so
+     * asking for more workers than the ports provide just wastes a lcore.
+     * Do not spawn those workers and say so. */
+    int queues = 0;
+    for (int port = 0; port < d->nports; port++) {
+        if (atomic_load_explicit(&d->port_slot[port], memory_order_relaxed) < 0)
+            continue;
+        if (d->port_nq[port] > 0 && (queues == 0 || d->port_nq[port] < queues))
+            queues = d->port_nq[port];
+    }
+    if (queues > 0 && d->workers > queues) {
+        fprintf(stderr,
+                "workers: %d requested but only %d queue pairs are available; "
+                "starting %d workers\n",
+                d->workers, queues, queues);
+        d->workers = queues;
+    }
     if (d->workers > 0) {
         int n = 0;
         unsigned int lcore;

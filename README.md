@@ -604,8 +604,15 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
 ## 8. 並列処理と設定反映
 
 - `--workers N` で N 個のワーカー lcore を起動します。
-- 各 DPDK ポートに N 個（PMD の上限まで）の RX/TX キューを作り、RSS で
-  フローを分散します。
+- 各 DPDK ポートに N 本（PMD の上限、mbuf プールの上限まで）の RX/TX キューを
+  作り、**ワーカー 1 つが 1 本を担当**します。RSS が使える PMD ではゲスト内で、
+  `net_virtio` などではホスト側でフローを分散します（いずれも**フロー単位**）。
+- PMD が提供するキューペア数より `--workers` が多い場合、キューを持てない
+  ワーカーは起動せず、実数に合わせます:
+
+  ```text
+  workers: 5 requested but only 4 queue pairs are available; starting 4 workers
+  ```
 - 設定は不変の `struct tr_runtime` として構築し、一括差し替え。
   パケット処理は per-worker の reader flag と writer gate だけを使い、
   通常の RX/TX パスでは `rwlock` を取得しません。設定変更時は writer が
