@@ -12,6 +12,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <rte_prefetch.h>
 #include <stdio.h>
@@ -330,7 +331,7 @@ pkt_single(const struct rte_mbuf *m)
 static const char *const drop_reason_names[TR_DROP_COUNT] = {
     "rx-short",  "rx-mac",  "rx-type", "rx-cksum", "rx-malformed",
     "no-route",  "mtu",     "df",      "ttl",      "neigh",
-    "frag",      "tunnel",  "no-tunnel", "bridge", "other",
+    "frag",      "tunnel",  "no-tunnel", "bridge", "tx-full", "other",
 };
 
 const char *tr_drop_reason_name(int reason)
@@ -402,18 +403,27 @@ stats_tx(struct tr_engine *e, int worker, int if_slot, uint32_t len)
         a->bytes = len;
         return;
     }
-    if (worker >= 0 && worker < TR_MAX_WORKERS) {
-        atomic_fetch_add_explicit(&e->stats[if_slot][worker].tx_pkts, 1,
-                                  memory_order_relaxed);
-        atomic_fetch_add_explicit(&e->stats[if_slot][worker].tx_bytes, len,
-                                  memory_order_relaxed);
-    } else {
-        /* Control-plane transmission (ping/RS). */
-        atomic_fetch_add_explicit(&e->stats[if_slot][0].tx_pkts, 1,
-                                  memory_order_relaxed);
-        atomic_fetch_add_explicit(&e->stats[if_slot][0].tx_bytes, len,
-                                  memory_order_relaxed);
-    }
+    /* Control-plane transmission (ping/ARP/NDP/RA) arrives with worker ==
+     * e->workers; it must be accounted in a bucket that `show statistics`
+     * sums (worker 0), not in the unused slot beyond the worker range. */
+    int w = (worker >= 0 && worker < e->workers) ? worker : 0;
+    atomic_fetch_add_explicit(&e->stats[if_slot][w].tx_pkts, 1,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&e->stats[if_slot][w].tx_bytes, len,
+                              memory_order_relaxed);
+}
+
+void tr_engine_tx_drop(struct tr_engine *e, int worker, int if_slot,
+                       uint32_t pkts)
+{
+    if (!e || pkts == 0 || if_slot < 0 || if_slot >= TR_MAX_IFACES)
+        return;
+    int w = (worker >= 0 && worker < e->workers) ? worker : 0;
+    atomic_fetch_add_explicit(&e->stats[if_slot][w].drops, pkts,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&e->stats[if_slot][w]
+                                   .drop_reason[TR_DROP_TX_FULL],
+                              pkts, memory_order_relaxed);
 }
 
 static void stats_tx_flush(struct tr_engine *e, int worker)
@@ -1989,7 +1999,7 @@ static void process_outer(struct tr_engine *e, int worker,
     m->pkt_len = frame.len;
     m->data_len = frame.len;
     if (if_slot_stats_valid(e, worker, tslot))
-        atomic_fetch_add_explicit(&e->stats[tslot][worker].reasm_ok, 1,
+        atomic_fetch_add_explicit(&e->stats[tslot][worker].decap_ok, 1,
                                   memory_order_relaxed);
     /* Clamp TCP MSS on frames leaving the tunnel as well.  Clamping only on
      * the transmit side would leave a SYN-ACK coming out of the tunnel
@@ -2014,6 +2024,9 @@ static void reasm_output(struct tr_engine *e, int worker,
         free(out->data);
         return;
     }
+    if (if_slot_stats_valid(e, worker, ingress))
+        atomic_fetch_add_explicit(&e->stats[ingress][worker].reasm_ok, 1,
+                                  memory_order_relaxed);
     memset(mtod(m), 0, ETH_HLEN);
     memcpy(mtod(m) + ETH_HLEN, out->data, out->len);
     p = mtod(m) + ETH_HLEN;
@@ -3321,6 +3334,8 @@ int tr_engine_ping(struct tr_engine *e, const struct tr_ip *target,
     int sent = 0;
     uint16_t id;
     char tbuf[96];
+    uint64_t rtt_min = 0, rtt_max = 0, rtt_sum = 0, rtt_sum2 = 0;
+    uint64_t tx_us_max = 0;
 
     if (!e || !target || !out || count < 1 || count > TR_PING_MAX ||
         payload_len < 8 || payload_len > 1400 || timeout_ms < 100)
@@ -3431,8 +3446,12 @@ int tr_engine_ping(struct tr_engine *e, const struct tr_ip *target,
         send_ms = tr_monotonic_ms();
         pthread_mutex_unlock(&e->ping.lock);
 
+        uint64_t tx0 = tr_monotonic_ns();
         int rc = ping_send_packet(e, rt, egress, &next_hop, &chosen, &tgt,
                                   id, (uint16_t)i, payload_len, 64);
+        uint64_t tx_us = (tr_monotonic_ns() - tx0) / 1000;
+        if (tx_us > tx_us_max)
+            tx_us_max = tx_us;
         pthread_rwlock_unlock(&e->rt_lock);
         if (rc) {
             fprintf(f, "ping: send failed\n");
@@ -3461,6 +3480,12 @@ int tr_engine_ping(struct tr_engine *e, const struct tr_ip *target,
                     payload_len + 8, abuf, i, ttl,
                     (double)rtt_ns / 1e6);
             received++;
+            if (rtt_min == 0 || rtt_ns < rtt_min)
+                rtt_min = rtt_ns;
+            if (rtt_ns > rtt_max)
+                rtt_max = rtt_ns;
+            rtt_sum += rtt_ns;
+            rtt_sum2 += rtt_ns * rtt_ns;
         } else {
             fprintf(f, "Request timeout for icmp_seq=%d\n", i);
         }
@@ -3474,6 +3499,22 @@ int tr_engine_ping(struct tr_engine *e, const struct tr_ip *target,
     fprintf(f, "--- %s ping statistics ---\n", tbuf);
     fprintf(f, "%d packets transmitted, %d received, %d%% packet loss\n",
             sent, received, sent ? (sent - received) * 100 / sent : 100);
+    /* The probe is transmitted from the main lcore, so a stall there is
+     * measured as network round-trip time even though no packet waited on the
+     * wire.  Only mention it when it is big enough to distort the result. */
+    if (tx_us_max >= 1000)
+        fprintf(f, "note: probe transmission stalled up to %.1f ms on the "
+                   "main lcore\n", (double)tx_us_max / 1000);
+    if (received) {
+        /* Same summary as iputils, so a router-side measurement can be
+         * compared directly with one taken on a host behind the router. */
+        double avg = (double)rtt_sum / received;
+        double var = (double)rtt_sum2 / received - avg * avg;
+        double mdev = var > 0 ? sqrt(var) : 0;
+        fprintf(f, "rtt min/avg/max/mdev = %.3f/%.3f/%.3f/%.3f ms\n",
+                (double)rtt_min / 1e6, avg / 1e6, (double)rtt_max / 1e6,
+                mdev / 1e6);
+    }
     fclose(f);
     pthread_mutex_lock(&e->ping.lock);
     atomic_store_explicit(&e->ping.active, false, memory_order_release);
@@ -3648,7 +3689,7 @@ int tr_engine_stats_text(struct tr_engine *e, char **out)
         if (!e->rt->cfg.ifaces[i].present)
             continue;
         uint64_t rx = 0, tx = 0, drop = 0, bytes = 0, arp = 0, ndp = 0,
-                 frag = 0, reasm = 0, fail = 0, mss = 0;
+                 frag = 0, decap = 0, reasm = 0, fail = 0, mss = 0;
         uint64_t why[TR_DROP_COUNT] = {0};
         for (int w = 0; w < e->workers; w++) {
             const struct tr_if_stats *s = &e->stats[i][w];
@@ -3659,6 +3700,7 @@ int tr_engine_stats_text(struct tr_engine *e, char **out)
             arp += atomic_load_explicit(&s->arp_tx, memory_order_relaxed);
             ndp += atomic_load_explicit(&s->ndp_tx, memory_order_relaxed);
             frag += atomic_load_explicit(&s->frag_tx, memory_order_relaxed);
+            decap += atomic_load_explicit(&s->decap_ok, memory_order_relaxed);
             reasm += atomic_load_explicit(&s->reasm_ok, memory_order_relaxed);
             fail += atomic_load_explicit(&s->reasm_fail,
                                          memory_order_relaxed);
@@ -3673,10 +3715,12 @@ int tr_engine_stats_text(struct tr_engine *e, char **out)
                 (unsigned long long)tx, (unsigned long long)drop,
                 (unsigned long long)bytes, (unsigned long long)arp,
                 (unsigned long long)ndp, (unsigned long long)frag);
-        if (reasm || fail || mss)
-            fprintf(f, "  reassembled %llu failed %llu mss-clamped %llu\n",
-                    (unsigned long long)reasm, (unsigned long long)fail,
-                    (unsigned long long)mss);
+        if (decap || reasm || fail || mss)
+            fprintf(f,
+                    "  decapped %llu reassembled %llu reasm-failed %llu "
+                    "mss-clamped %llu\n",
+                    (unsigned long long)decap, (unsigned long long)reasm,
+                    (unsigned long long)fail, (unsigned long long)mss);
         /* Drop breakdown: only the reasons that actually fired.  This is what
          * separates "the underlay is full of packets we do not route" from
          * "our own frames are too big for the egress MTU". */

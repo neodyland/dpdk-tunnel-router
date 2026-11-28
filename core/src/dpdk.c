@@ -26,6 +26,7 @@ struct tr_tx_batch {
     uint16_t port;
     uint16_t q;
     uint16_t n;
+    int slot; /* egress interface of the first packet in the batch */
     struct rte_mbuf *m[TR_TX_BURST];
 };
 
@@ -45,18 +46,33 @@ struct tr_dpdk {
     bool port_tx_ipv4_cksum[TR_PORT_MAX];
     _Atomic bool stop;
     _Atomic bool workers_running;
+    /* Off-CPU time of each worker while it had work to do.  This is the only
+     * way the data plane can add latency without dropping: if the lcore is
+     * descheduled, the NIC rings absorb the backlog (no rx drop until they
+     * overflow) and every packet in flight waits for the worker to run again.
+     * Folded over 64 iterations at a time so the clock_gettime() cost is
+     * negligible. */
+    _Atomic uint64_t offcpu_max_us[TR_MAX_WORKERS];
+    _Atomic uint64_t offcpu_stalls[TR_MAX_WORKERS]; /* >= 1 ms off-CPU */
     struct tr_tx_batch tx[TR_MAX_WORKERS][TR_PORT_MAX];
     bool started;
     int lcores[TR_MAX_WORKERS];
 };
 
-static void tx_flush_batch(struct tr_dpdk *d, struct tr_tx_batch *b)
+static void tx_flush_batch(struct tr_dpdk *d, int worker,
+                           struct tr_tx_batch *b)
 {
     if (b->n == 0)
         return;
     uint16_t sent = rte_eth_tx_burst(b->port, b->q, b->m, b->n);
-    for (uint16_t i = sent; i < b->n; i++)
-        rte_pktmbuf_free(b->m[i]);
+    if (sent < b->n) {
+        /* The port's TX ring had no room.  These frames are gone, so count
+         * them as tx-full drops instead of losing them silently. */
+        tr_engine_tx_drop(d->engine, worker, b->slot,
+                          (uint32_t)(b->n - sent));
+        for (uint16_t i = sent; i < b->n; i++)
+            rte_pktmbuf_free(b->m[i]);
+    }
     b->n = 0;
 }
 
@@ -65,7 +81,7 @@ static void tx_flush_all(struct tr_dpdk *d, int worker)
     if (worker < 0 || worker >= d->workers)
         return;
     for (int port = 0; port < d->nports; port++)
-        tx_flush_batch(d, &d->tx[worker][port]);
+        tx_flush_batch(d, worker, &d->tx[worker][port]);
 }
 
 static void tx_burst(void *arg, int worker, int if_slot, struct rte_mbuf *m)
@@ -96,24 +112,30 @@ static void tx_burst(void *arg, int worker, int if_slot, struct rte_mbuf *m)
         q = d->port_tx_ctrl_q[port];
         if (q < 0)
             q = 0;
-        if (rte_eth_tx_burst((uint16_t)port, (uint16_t)q, &m, 1) != 1)
+        if (rte_eth_tx_burst((uint16_t)port, (uint16_t)q, &m, 1) != 1) {
+            tr_engine_tx_drop(d->engine, worker, if_slot, 1);
             rte_pktmbuf_free(m);
+        }
         return;
     }
     q = worker % (d->port_nq[port] > 0 ? d->port_nq[port] : 1);
     if (!atomic_load_explicit(&d->workers_running, memory_order_relaxed)) {
-        if (rte_eth_tx_burst((uint16_t)port, (uint16_t)q, &m, 1) != 1)
+        if (rte_eth_tx_burst((uint16_t)port, (uint16_t)q, &m, 1) != 1) {
+            tr_engine_tx_drop(d->engine, worker, if_slot, 1);
             rte_pktmbuf_free(m);
+        }
         return;
     }
     struct tr_tx_batch *b = &d->tx[worker][port];
     if (b->n > 0 && (b->port != (uint16_t)port || b->q != (uint16_t)q))
-        tx_flush_batch(d, b);
+        tx_flush_batch(d, worker, b);
+    if (b->n == 0)
+        b->slot = if_slot;
     b->port = (uint16_t)port;
     b->q = (uint16_t)q;
     b->m[b->n++] = m;
     if (b->n == TR_TX_BURST)
-        tx_flush_batch(d, b);
+        tx_flush_batch(d, worker, b);
 }
 
 int tr_dpdk_refresh(struct tr_dpdk *d)
@@ -335,6 +357,10 @@ struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,
         d->nports = TR_PORT_MAX;
     atomic_store(&d->stop, false);
     atomic_store(&d->workers_running, false);
+    for (int i = 0; i < TR_MAX_WORKERS; i++) {
+        atomic_store(&d->offcpu_max_us[i], 0);
+        atomic_store(&d->offcpu_stalls[i], 0);
+    }
     for (int i = 0; i < TR_PORT_MAX; i++) {
         atomic_store(&d->port_slot[i], -1);
         d->port_tx_ctrl_q[i] = -1;
@@ -389,6 +415,16 @@ struct worker_arg {
     int worker;
 };
 
+/* CPU time consumed by the calling thread (excludes time descheduled). */
+static inline uint64_t thread_cpu_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static int worker_main(void *arg)
 {
     struct worker_arg *wa = arg;
@@ -396,6 +432,12 @@ static int worker_main(void *arg)
     int worker = wa->worker;
     struct rte_mbuf *bufs[TR_RX_BURST];
     unsigned idle_loops = 0;
+    const uint64_t tsc_hz = rte_get_tsc_hz();
+    const uint64_t measure_after = rte_rdtsc() + tsc_hz; /* skip warm-up */
+    uint64_t win_start_tsc = rte_rdtsc();
+    uint64_t win_start_cpu = thread_cpu_ns();
+    unsigned win_iters = 0;
+    bool in_window = false;
 
     while (!atomic_load_explicit(&d->stop, memory_order_relaxed)) {
         bool did_work = false;
@@ -418,11 +460,43 @@ static int worker_main(void *arg)
             tx_flush_all(d, worker);
         }
         if (!did_work) {
+            /* Drop a partial window: otherwise the time the worker spent idle
+             * (up to 20 us per sleep) would be counted as off-CPU time. */
+            in_window = false;
             tx_flush_all(d, worker);
             if (idle_loops++ < 64)
                 rte_pause();
             else
                 rte_delay_us_block(20);
+            continue;
+        }
+        if (!in_window) {
+            in_window = true;
+            win_start_tsc = rte_rdtsc();
+            win_start_cpu = thread_cpu_ns();
+            win_iters = 0;
+        }
+        /* Account off-CPU time over a window of 64 busy iterations. */
+        if (++win_iters >= 64) {
+            uint64_t now_tsc = rte_rdtsc();
+            uint64_t wall_ns = tsc_hz
+                                   ? (now_tsc - win_start_tsc) * 1000000000ull /
+                                         tsc_hz
+                                   : 0;
+            uint64_t cpu_ns = thread_cpu_ns() - win_start_cpu;
+            if (now_tsc > measure_after && wall_ns > cpu_ns) {
+                uint64_t off_us = (wall_ns - cpu_ns) / 1000;
+                if (off_us > atomic_load_explicit(&d->offcpu_max_us[worker],
+                                                 memory_order_relaxed))
+                    atomic_store_explicit(&d->offcpu_max_us[worker], off_us,
+                                          memory_order_relaxed);
+                if (off_us >= 1000)
+                    atomic_fetch_add_explicit(&d->offcpu_stalls[worker], 1,
+                                              memory_order_relaxed);
+            }
+            win_start_tsc = now_tsc;
+            win_start_cpu = thread_cpu_ns();
+            win_iters = 0;
         }
     }
     tx_flush_all(d, worker);
@@ -495,18 +569,33 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
     fprintf(f, "workers %d, DPDK ports %d\n", d->workers, d->nports);
     for (int p = 0; p < d->nports; p++) {
         struct rte_eth_stats st;
+        struct rte_eth_dev_info info;
+        const char *drv = "?";
         int slot = atomic_load_explicit(&d->port_slot[p],
                                         memory_order_relaxed);
+        if (rte_eth_dev_info_get((uint16_t)p, &info) == 0 && info.driver_name)
+            drv = info.driver_name;
         if (rte_eth_stats_get((uint16_t)p, &st) == 0)
             fprintf(f,
-                    "port %d if%d: rx %llu tx %llu imissed %llu ierrors "
-                    "%llu oerrors %llu\n",
-                    p, slot, (unsigned long long)st.ipackets,
+                    "port %d if%d (%s): rx %llu tx %llu imissed %llu "
+                    "ierrors %llu oerrors %llu queues %d\n",
+                    p, slot, drv, (unsigned long long)st.ipackets,
                     (unsigned long long)st.opackets,
                     (unsigned long long)st.imissed,
                     (unsigned long long)st.ierrors,
-                    (unsigned long long)st.oerrors);
+                    (unsigned long long)st.oerrors, d->port_nq[p]);
     }
+    /* Off-CPU time while the worker had packets to process.  Milliseconds
+     * here mean the lcore was descheduled (oversubscribed CPU, CPU not
+     * isolated, busy hypervisor neighbour): that is what turns into latency
+     * while the NIC rings absorb the backlog, without any drop being counted. */
+    for (int w = 0; w < d->workers; w++)
+        fprintf(f,
+                "worker %d: off-cpu max %llu us, stalls >=1ms %llu\n", w,
+                (unsigned long long)atomic_load_explicit(&d->offcpu_max_us[w],
+                                                         memory_order_relaxed),
+                (unsigned long long)atomic_load_explicit(
+                    &d->offcpu_stalls[w], memory_order_relaxed));
     fclose(f);
     *out = buf;
     return 0;

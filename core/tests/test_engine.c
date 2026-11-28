@@ -468,8 +468,15 @@ static int test_drop_reasons(struct rte_mempool *mp, struct capture *cap)
     CHECK(tr_engine_input(e, 0, eth0, m) == 0);
 
     capture_reset(cap);
+    /* Egress TX-ring drops are reported by the DPDK TX path; the control
+     * plane passes worker == e->workers, which must still be accounted in a
+     * bucket `show statistics` sums. */
+    int eth1_slot = tr_config_find_const(&env_cfg, "eth1")->slot;
+    tr_engine_tx_drop(e, 0, eth1_slot, 3);
+    tr_engine_tx_drop(e, 1, eth1_slot, 2);
     CHECK(tr_engine_stats_text(e, &out) == 0);
     CHECK(out != NULL);
+    CHECK(stat_reason(out, "tx-full") == 5);
     CHECK(stat_reason(out, "rx-mac") == 1);
     CHECK(stat_reason(out, "rx-cksum") == 1);
     CHECK(stat_reason(out, "rx-short") == 1);
@@ -1067,6 +1074,21 @@ static int test_tunnel_overlay(struct rte_mempool *mp, struct capture *cap)
     CHECK(re[14 + 9] == 1);
     CHECK(re[14 + 20] == 0);
     CHECK(memcmp(re + 14 + 16, &isrc.u.v4, 4) == 0);
+    /* The decapsulated packet is reported separately from fragment
+     * reassembly: `decapped` counts tunnel decapsulation, `reassembled`
+     * counts packets that arrived as fragments. */
+    char *stats = NULL;
+    CHECK(tr_engine_stats_text(e, &stats) == 0);
+    const char *tl = stats ? strstr(stats, "tun0") : NULL;
+    CHECK(tl != NULL);
+    unsigned long long n_decap = 0, n_reasm = 0, n_fail = 0, n_mss = 0;
+    if (tl)
+        CHECK(sscanf(strstr(tl, "decapped"),
+                     "decapped %llu reassembled %llu reasm-failed %llu "
+                     "mss-clamped %llu", &n_decap, &n_reasm, &n_fail,
+                     &n_mss) == 4);
+    CHECK(n_decap >= 1);
+    free(stats);
     capture_reset(cap);
     tr_engine_destroy(e);
     return 0;
@@ -1960,6 +1982,9 @@ static int test_ping6(struct rte_mempool *mp, struct capture *cap)
         fprintf(stderr, "ping6 output:\n%s\n", out);
         CHECK(0);
     }
+    /* iputils-compatible RTT summary, for comparing a router-side measurement
+     * with one taken on a host behind the router. */
+    CHECK(strstr(out, "rtt min/avg/max/mdev = ") != NULL);
     /* The queued request must have been flushed to the resolved next hop with
      * the router's own address as the source. */
     struct rte_mbuf *req = find_icmp6(cap, 128, NULL);
@@ -1990,6 +2015,17 @@ static int test_ping6(struct rte_mempool *mp, struct capture *cap)
     if (req_idx >= 0)
         CHECK(cap->worker[req_idx] == 0);
     free(out);
+    /* The NS is a control-plane transmission: it has to appear in the eth1
+     * TX column of `show statistics`. */
+    char *stats = NULL;
+    CHECK(tr_engine_stats_text(e, &stats) == 0);
+    unsigned long long rx = 0, tx = 0, drops = 0;
+    const char *line = stats ? strstr(stats, "eth1 ") : NULL;
+    CHECK(line != NULL);
+    if (line)
+        CHECK(sscanf(line, "eth1 %llu %llu %llu", &rx, &tx, &drops) == 3);
+    CHECK(tx >= 2); /* neighbor solicitation + flushed echo request */
+    free(stats);
     capture_reset(cap);
     tr_engine_destroy(e);
     return 0;

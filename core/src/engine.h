@@ -30,6 +30,7 @@ enum tr_drop_reason {
     TR_DROP_TUNNEL,       /* tunnel not ready, encap or decap failure */
     TR_DROP_NO_TUNNEL,    /* outer packet matched no tunnel */
     TR_DROP_BRIDGE,       /* bridge member or MTU drop */
+    TR_DROP_TX_FULL,      /* the egress port's TX ring had no room */
     TR_DROP_OTHER,        /* uncategorised */
     TR_DROP_COUNT
 };
@@ -46,7 +47,8 @@ struct tr_if_stats {
     _Atomic uint64_t arp_tx;
     _Atomic uint64_t ndp_tx;
     _Atomic uint64_t frag_tx;
-    _Atomic uint64_t reasm_ok;
+    _Atomic uint64_t decap_ok; /* packets decapsulated from a tunnel */
+    _Atomic uint64_t reasm_ok; /* fragmented packets successfully reassembled */
     _Atomic uint64_t reasm_fail;
     _Atomic uint64_t mss_clamped;
 };
@@ -65,6 +67,12 @@ struct tr_engine *tr_engine_create(const struct tr_engine_params *params,
 void tr_engine_destroy(struct tr_engine *e);
 void tr_engine_set_tx(struct tr_engine *e, tr_tx_fn tx, void *arg);
 void tr_engine_set_tx_ipv4_cksum(struct tr_engine *e, bool enabled);
+
+/* Report frames the TX callback could not hand to the PMD (a full TX ring).
+ * `worker` follows the same convention as the TX callback: a worker index, or
+ * e->workers for control-plane traffic. */
+void tr_engine_tx_drop(struct tr_engine *e, int worker, int if_slot,
+                       uint32_t pkts);
 
 /* Send ICMP echo requests through the data plane and wait for replies.
  * `interface` and `source` may be NULL. `out` is malloc'ed. */

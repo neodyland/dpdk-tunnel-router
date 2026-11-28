@@ -173,7 +173,7 @@ ctl show interfaces | grep -q '203.0.113.1/24' || {
 # worker, so make sure they actually reach the PMD: net_null cannot answer,
 # but the port's TX counter has to advance.
 pmd_tx() {
-    ctl show status | sed -n 's/^port [0-9]* if[0-9]*: rx [0-9]* tx \([0-9]*\).*/\1/p' | head -1
+    ctl show status | sed -n 's/^port [0-9]* if[0-9]* (\([^)]*\)): rx [0-9]* tx \([0-9]*\).*/\2/p' | head -1
 }
 tx_before=$(pmd_tx)
 ping_out=$(ctl ping 203.0.113.254 count 1 timeout 100)
