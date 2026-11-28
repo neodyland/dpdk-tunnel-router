@@ -16,12 +16,16 @@ static void entry_reset(struct tr_reasm_entry *e)
 {
     uint8_t *payload = e->payload;
 
+    if (e->mbuf)
+        rte_pktmbuf_free(e->mbuf);
     memset(e, 0, sizeof(*e));
     e->payload = payload;
 }
 
 static void entry_free(struct tr_reasm_entry *e)
 {
+    if (e->mbuf)
+        rte_pktmbuf_free(e->mbuf);
     free(e->payload);
     memset(e, 0, sizeof(*e));
 }
@@ -102,8 +106,30 @@ static int entry_prepare(struct tr_reasm_entry *e, uint32_t total)
     return 0;
 }
 
-static int entry_add_fragment(struct tr_reasm_entry *e, uint32_t off,
-                              uint32_t len, const uint8_t *payload, bool more,
+/* Copy one fragment into the assembly area: the entry's mbuf when the caller
+ * provided a pool (fragments land behind the header the caller will write),
+ * otherwise the heap buffer that holds only the payload. */
+static int entry_store(struct tr_reasm_entry *e, uint32_t hlen, uint32_t off,
+                       uint32_t len, const uint8_t *payload)
+{
+    if (e->mbuf) {
+        /* Everything a forwardable frame needs fits in one pool buffer; a
+         * larger packet could not be transmitted by any interface anyway. */
+        if (hlen + off + len > rte_pktmbuf_tailroom(e->mbuf))
+            return -1;
+        memcpy(rte_pktmbuf_mtod(e->mbuf, uint8_t *) + e->headroom + hlen + off,
+               payload, len);
+        return 0;
+    }
+    if (entry_prepare(e, off + len))
+        return -1;
+    memcpy(e->payload + off, payload, len);
+    return 0;
+}
+
+static int entry_add_fragment(struct tr_reasm_entry *e, uint32_t hlen,
+                              uint32_t off, uint32_t len,
+                              const uint8_t *payload, bool more,
                               uint64_t now)
 {
     if (off % 8 || (more && (len % 8)))
@@ -144,7 +170,8 @@ static int entry_add_fragment(struct tr_reasm_entry *e, uint32_t off,
     }
     if (e->have_total && off + len > e->total_len)
         return -1;
-    memcpy(e->payload + off, payload, len);
+    if (entry_store(e, hlen, off, len, payload))
+        return -1;
     /* Fragments may not overlap (checked above) and exact duplicates return
      * early, so the covered byte count is the sum of the fragment lengths. */
     e->received += len;
@@ -187,29 +214,57 @@ static uint8_t *packet_alloc(struct rte_mempool *mp, uint32_t headroom,
     return out->data;
 }
 
+/* Finish a completed packet: either in the mbuf the fragments were assembled
+ * into, or in a freshly allocated buffer followed by one copy. */
+static uint8_t *emit_target(struct tr_reasm_entry *e, struct tr_reasm_out *out,
+                            struct rte_mempool *mp, uint32_t headroom,
+                            uint32_t total, int *in_mbuf)
+{
+    uint8_t *p;
+
+    *in_mbuf = e->mbuf != NULL;
+    if (*in_mbuf) {
+        p = rte_pktmbuf_mtod(e->mbuf, uint8_t *) + e->headroom;
+        /* The payload was assembled behind this header slot; fill it in. */
+        memcpy(p, e->header, e->header_len);
+        if (!rte_pktmbuf_append(e->mbuf, (uint16_t)total))
+            return NULL;
+        out->mbuf = e->mbuf;
+        e->mbuf = NULL;
+        out->data = p;
+        return p;
+    }
+    p = packet_alloc(mp, headroom, total, out);
+    if (p)
+        memcpy(p, e->header, e->header_len);
+    return p;
+}
+
 static int emit4(struct tr_reasm_entry *e, struct tr_reasm_out *out,
                  struct rte_mempool *mp, uint32_t headroom)
 {
     uint32_t hlen = e->header_len;
     uint32_t total = hlen + e->total_len;
+    uint16_t csum;
     uint8_t *p;
+    int in_mbuf = 0;
 
     if (hlen < 20 || total > 65535)
         return -1;
-    p = packet_alloc(mp, headroom, total, out);
+    p = emit_target(e, out, mp, headroom, total, &in_mbuf);
     if (!p)
         return -1;
-    memcpy(p, e->header, hlen);
     p[2] = (uint8_t)(total >> 8);
     p[3] = (uint8_t)total;
     p[6] = 0;
     p[7] = 0;
     p[10] = 0;
     p[11] = 0;
-    uint16_t csum = tr_checksum16(p, hlen, 0);
+    csum = tr_checksum16(p, hlen, 0);
     p[10] = (uint8_t)(csum >> 8);
     p[11] = (uint8_t)csum;
-    memcpy(p + hlen, e->payload, e->total_len);
+    if (!in_mbuf)
+        memcpy(p + hlen, e->payload, e->total_len);
     out->len = total;
     out->family = 4;
     return 1;
@@ -222,24 +277,45 @@ static int emit6(struct tr_reasm_entry *e, struct tr_reasm_out *out,
     uint32_t total = hlen + e->total_len;
     uint32_t plen;
     uint8_t *p;
+    int in_mbuf = 0;
 
     if (hlen < 40)
         return -1;
     plen = hlen - 40 + e->total_len;
     if (plen > 65535)
         return -1;
-    p = packet_alloc(mp, headroom, total, out);
+    p = emit_target(e, out, mp, headroom, total, &in_mbuf);
     if (!p)
         return -1;
-    memcpy(p, e->header, hlen);
     p[4] = (uint8_t)(plen >> 8);
     p[5] = (uint8_t)plen;
     if (hlen == 40)
         p[6] = e->proto;
-    memcpy(p + hlen, e->payload, e->total_len);
+    if (!in_mbuf)
+        memcpy(p + hlen, e->payload, e->total_len);
     out->len = total;
     out->family = 6;
     return 1;
+}
+
+/* Start assembling in an mbuf when the caller supplied a pool. */
+static int entry_start_mbuf(struct tr_reasm_entry *e, struct rte_mempool *mp,
+                            uint32_t headroom)
+{
+    struct rte_mbuf *m;
+
+    if (!mp || e->mbuf)
+        return 0;
+    m = rte_pktmbuf_alloc(mp);
+    if (!m)
+        return -1;
+    if (!rte_pktmbuf_append(m, (uint16_t)headroom)) {
+        rte_pktmbuf_free(m);
+        return -1;
+    }
+    e->mbuf = m;
+    e->headroom = headroom;
+    return 0;
 }
 
 static int reasm4_input(struct tr_reasm *r, int if_slot,
@@ -259,11 +335,14 @@ static int reasm4_input(struct tr_reasm *r, int if_slot,
     e = entry_get(r, if_slot, 4, src, dst, id, proto, now_ms);
     if (!e)
         return -1;
+    if (entry_start_mbuf(e, mp, headroom))
+        return -1;
     if (frag_off == 0) {
         memcpy(e->header, header, header_len);
         e->header_len = header_len;
     }
-    if (entry_add_fragment(e, frag_off, payload_len, payload, more, now_ms))
+    if (entry_add_fragment(e, header_len, frag_off, payload_len, payload, more,
+                           now_ms))
         return -1;
     if (entry_complete(e)) {
         int rc = emit4(e, out, mp, headroom);
@@ -315,11 +394,14 @@ static int reasm6_input(struct tr_reasm *r, int if_slot,
     e = entry_get(r, if_slot, 6, src, dst, id, next_header, now_ms);
     if (!e)
         return -1;
+    if (entry_start_mbuf(e, mp, headroom))
+        return -1;
     if (frag_off == 0) {
         memcpy(e->header, unfrag, unfrag_len);
         e->header_len = unfrag_len;
     }
-    if (entry_add_fragment(e, frag_off, payload_len, payload, more, now_ms))
+    if (entry_add_fragment(e, unfrag_len, frag_off, payload_len, payload, more,
+                           now_ms))
         return -1;
     if (entry_complete(e)) {
         int rc = emit6(e, out, mp, headroom);

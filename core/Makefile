@@ -20,6 +20,7 @@ AB      := $(BUILD)/engine_ab
 FRAGBENCH := $(BUILD)/frag_bench
 REASMBENCH := $(BUILD)/reasm_bench
 NEIGHBENCH := $(BUILD)/neigh_bench
+TXBENCH := $(BUILD)/tx_bench
 AB_BASE ?=
 AB_REF  := $(BUILD)/engine_ref.o
 
@@ -28,7 +29,7 @@ CFLAGS  += -std=gnu11 -Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-parameter \
            -D_GNU_SOURCE -DTR_VERSION=\"$(VERSION)\" -pthread -Isrc $(DPDK_CFLAGS)
 LDFLAGS += $(DPDK_LIBS) -pthread -ldl -lm
 
-.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run reasmbench reasmbench-run neighbench neighbench-run
+.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run reasmbench reasmbench-run neighbench neighbench-run txbench txbench-run
 all: $(BIN)
 
 $(OBJ)/%.o: src/%.c
@@ -121,6 +122,17 @@ neighbench: $(NEIGHBENCH)
 
 neighbench-run: $(NEIGHBENCH)
 	$(NEIGHBENCH)
+
+# TX batching microbenchmark (see bench/tx_bench.c).
+$(TXBENCH): bench/tx_bench.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -o $@
+
+txbench: $(TXBENCH)
+
+txbench-run: $(TXBENCH)
+	@mkdir -p $(ROOT)/run $(ROOT)/tmp
+	XDG_RUNTIME_DIR=$(ROOT)/run TMPDIR=$(ROOT)/tmp $(TXBENCH)
 
 test: $(TESTS)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp
