@@ -10,6 +10,10 @@ struct tr_dpdk;
 struct tr_dpdk_params {
     int workers;
     struct rte_mempool *mp;
+    /* Never configure RSS: use the queue pairs with device/host flow steering
+     * instead (needed on virtio-net, whose RSS support depends on the host and
+     * whose host backend already distributes flows across queue pairs). */
+    bool no_rss;
 };
 
 struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,

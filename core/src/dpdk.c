@@ -33,6 +33,7 @@ struct tr_tx_batch {
 struct tr_dpdk {
     struct tr_engine *engine;
     int workers;
+    bool no_rss;
     int nports;
     struct rte_mempool *mp;
     _Atomic int port_slot[TR_PORT_MAX];
@@ -248,6 +249,8 @@ static int configure_port(struct tr_dpdk *d, uint16_t port, uint32_t mtu,
     uint64_t wanted = RTE_ETH_RSS_IP | RTE_ETH_RSS_TCP | RTE_ETH_RSS_UDP |
                       RTE_ETH_RSS_IPV6;
     uint64_t rss_hf = wanted & info.flow_type_rss_offloads;
+    if (d->no_rss)
+        rss_hf = 0;
     if (nq > 1 && rss_hf != 0) {
         conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
         conf.rx_adv_conf.rss_conf.rss_hf = rss_hf;
@@ -266,9 +269,11 @@ static int configure_port(struct tr_dpdk *d, uint16_t port, uint32_t mtu,
         conf.rx_adv_conf.rss_conf.rss_hf = 0;
         if (nq > 1)
             fprintf(stderr,
-                    "port %u: RSS not advertised; using %u queues and "
-                    "relying on device/host flow steering\n",
-                    port, nq);
+                    "port %u: %s; using %u queues and relying on "
+                    "device/host flow steering\n",
+                    port, d->no_rss ? "RSS disabled by --no-rss"
+                                    : "RSS not advertised by PMD",
+                    nq);
     }
     if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_CHECKSUM)
         conf.rxmode.offloads = RTE_ETH_RX_OFFLOAD_CHECKSUM;
@@ -382,6 +387,7 @@ struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,
     }
     d->engine = engine;
     d->workers = params->workers;
+    d->no_rss = params->no_rss;
     d->mp = params->mp;
     d->nports = (int)rte_eth_dev_count_avail();
     if (d->nports > TR_PORT_MAX)

@@ -42,6 +42,7 @@ struct app {
     int nports;
     bool persist;
     bool allow_no_ports;
+    bool no_rss;
     uint64_t revision;
     uint64_t saved_revision;
 };
@@ -903,6 +904,8 @@ static void usage(const char *prog)
             "run/running.conf)\n"
             "  --ctl-sock PATH     control socket (default run/ctl.sock)\n"
             "  --workers N         worker lcores (default 1)\n"
+            "  --no-rss            never configure RSS: keep the device's queue\n"
+            "                      pairs and let the device/host steer flows\n"
             "  --plugin PATH       load a Rust tunnel-driver .so\n"
             "  --no-persist        do not write the running configuration\n"
             "  --allow-no-ports    start the control plane with zero DPDK ports\n",
@@ -958,6 +961,8 @@ int main(int argc, char **argv)
             app.persist = false;
         } else if (strcmp(argv[i], "--allow-no-ports") == 0) {
             app.allow_no_ports = true;
+        } else if (strcmp(argv[i], "--no-rss") == 0) {
+            app.no_rss = true;
         } else if (strcmp(argv[i], "--help") == 0 ||
                    strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
@@ -1031,6 +1036,7 @@ int main(int argc, char **argv)
 
     dparams.workers = app.workers;
     dparams.mp = mp;
+    dparams.no_rss = app.no_rss;
     app.dpdk = tr_dpdk_create(app.engine, &dparams, err, sizeof(err));
     if (!app.dpdk) {
         fprintf(stderr, "dpdk: %s\n", err);

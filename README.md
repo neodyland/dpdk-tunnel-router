@@ -615,7 +615,8 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
   再組み立てはワーカーごとの独立コンテキストです。
 - 設定変更時は近隣 / MAC テーブルをクリアし、古いバインディングを残しません。
 - PMD が RSS を広告しない場合（`net_virtio` で `VIRTIO_NET_F_RSS` が無い場合など）
-  は、RSS 設定を行わずに**キュー数はそのまま使います**。virtio-net のホスト側
+  は、RSS 設定を行わずに**キュー数はそのまま使います**（`--no-rss` を付けると、
+  PMD が RSS を広告していても同じ動作になります）。virtio-net のホスト側
   （tun/tap multiqueue。Proxmox VE の `mq=on`）はフローの対称ハッシュでキューを
   選び、キューペアごとに vhost スレッドが付くため、RSS が無くてもフローは分散
   します。分散しなかった場合は従来と同じくワーカー 1 つが処理します（キューが
@@ -847,6 +848,15 @@ router> ping <speedtest のサーバ IP>   # 回線飽和中の RTT（データ�
 | `worker N: off-cpu max` が ms 級 / `stalls >=1ms` が増える | ワーカー lcore が実行されていない（CPU 共有・過剰コミット・VM の vCPU 競合） | 下記「lcore の隔離」 |
 | ルーターからの ping が速い | キューは LAN 側（ルーターの下流） | LAN 側の機器 / ホストを確認 |
 | 最初の数発だけ遅く、その後 `rtt min/avg/max` が安定 | 直前のバルク転送の残留キュー、または経路収束 | 同じ ping を連続で 2 回実行して 2 回目が安定していれば残留キュー |
+
+起動オプションで RSS を明示的に無効化できます（virtio-net など、ホスト側が
+フロー分散を行う環境向け）。
+
+```sh
+... -- --workers 4 --no-rss
+# 起動ログ: port 0: RSS disabled by --no-rss; using 4 queues and relying on
+#           device/host flow steering
+```
 
 `show status` はポートごとに PMD ドライバ名と実際に作られたキュー数、ワーカーごとに
 「仕事があるのに実行されていなかった時間（off-cpu）」を表示します。`queues 1` は
