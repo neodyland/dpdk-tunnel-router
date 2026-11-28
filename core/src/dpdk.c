@@ -65,6 +65,7 @@ struct tr_dpdk {
     _Atomic uint64_t rx_gap_events[TR_MAX_WORKERS]; /* windows with >=10 ms */
     _Atomic uint64_t loaded_windows[TR_MAX_WORKERS];
     _Atomic uint64_t rx_pkts[TR_MAX_WORKERS]; /* per-queue distribution */
+    _Atomic uint64_t peak_pps[TR_MAX_WORKERS]; /* busiest 1 s window */
     struct tr_tx_batch tx[TR_MAX_WORKERS][TR_PORT_MAX];
     bool started;
     int lcores[TR_MAX_WORKERS];
@@ -403,6 +404,7 @@ struct tr_dpdk *tr_dpdk_create(struct tr_engine *engine,
         atomic_store(&d->rx_gap_events[i], 0);
         atomic_store(&d->loaded_windows[i], 0);
         atomic_store(&d->rx_pkts[i], 0);
+        atomic_store(&d->peak_pps[i], 0);
     }
     for (int i = 0; i < TR_PORT_MAX; i++) {
         atomic_store(&d->port_slot[i], -1);
@@ -558,6 +560,10 @@ static int worker_main(void *arg)
                                   memory_order_relaxed);
         if (now_tsc > measure_after) {
             uint64_t off_us = off_ns / 1000;
+            if (win_pkts > atomic_load_explicit(&d->peak_pps[worker],
+                                                memory_order_relaxed))
+                atomic_store_explicit(&d->peak_pps[worker], win_pkts,
+                                      memory_order_relaxed);
             atomic_fetch_add_explicit(&d->offcpu_windows[worker], 1,
                                       memory_order_relaxed);
             if (off_us > atomic_load_explicit(&d->offcpu_max_us[worker],
@@ -695,34 +701,28 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
                                               memory_order_relaxed);
         uint64_t pkts = atomic_load_explicit(&d->rx_pkts[w],
                                             memory_order_relaxed);
-        if (windows == 0)
-            fprintf(f, "worker %d: off-cpu n/a (no window measured yet), "
-                       "rx-idle n/a\n", w);
-        else if (loaded == 0)
-            fprintf(f, "worker %d: rx %llu pkts, off-cpu max %llu us "
-                       "(stalls >=1ms %llu, windows %llu), rx-idle n/a "
-                       "(no loaded window)\n",
-                    w, (unsigned long long)pkts,
+        uint64_t peak = atomic_load_explicit(&d->peak_pps[w],
+                                             memory_order_relaxed);
+        fprintf(f, "worker %d: rx %llu pkts, peak %llu pps, ", w,
+                (unsigned long long)pkts, (unsigned long long)peak);
+        if (windows == 0) {
+            fprintf(f, "off-cpu n/a (no window measured yet), rx-idle n/a\n");
+        } else {
+            fprintf(f, "off-cpu max %llu us (stalls >=1ms %llu, windows %llu), ",
                     (unsigned long long)max_us,
                     (unsigned long long)stalls, (unsigned long long)windows);
-        else if (rx_gap == 0)
-            fprintf(f, "worker %d: rx %llu pkts, off-cpu max %llu us "
-                       "(stalls >=1ms %llu, windows %llu), rx-idle 0 us "
-                       "(loaded %llu windows)\n",
-                    w, (unsigned long long)pkts,
-                    (unsigned long long)max_us,
-                    (unsigned long long)stalls, (unsigned long long)windows,
-                    (unsigned long long)loaded);
-        else
-            fprintf(f,
-                    "worker %d: rx %llu pkts, off-cpu max %llu us "
-                    "(stalls >=1ms %llu, windows %llu), rx-idle max %llu us "
-                    "at %llu pps (gaps >=10ms %llu)\n",
-                    w, (unsigned long long)pkts,
-                    (unsigned long long)max_us,
-                    (unsigned long long)stalls, (unsigned long long)windows,
-                    (unsigned long long)rx_gap, (unsigned long long)rx_pps,
-                    (unsigned long long)rx_events);
+            if (loaded == 0)
+                fprintf(f, "rx-idle n/a (no loaded window)\n");
+            else if (rx_gap == 0)
+                fprintf(f, "rx-idle 0 us (loaded %llu windows)\n",
+                        (unsigned long long)loaded);
+            else
+                fprintf(f,
+                        "rx-idle max %llu us at %llu pps (gaps >=10ms %llu)\n",
+                        (unsigned long long)rx_gap,
+                        (unsigned long long)rx_pps,
+                        (unsigned long long)rx_events);
+        }
     }
     /* With one queue per port only worker 0 can receive: the other workers
      * idle and the whole data plane runs on a single lcore. */

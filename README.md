@@ -867,12 +867,14 @@ PMD が 1 キューペアしか提供していない（または RSS もホス�
 
 ```text
 port 0 if0 (net_ice): rx 1822295 tx 5469783 imissed 0 ierrors 0 oerrors 0 queues 3
-worker 0: rx 4123456 pkts, off-cpu max 49 us (stalls >=1ms 0, windows 412), rx-idle max 12 us at 41000 pps (gaps >=10ms 1)
+worker 0: rx 4123456 pkts, peak 61000 pps, off-cpu max 49 us (stalls >=1ms 0, windows 412), rx-idle max 12 us at 41000 pps (gaps >=10ms 1)
 note: 1 RX/TX queue(s) per port, so only 1 of 4 workers receive traffic (RSS unavailable?)
 ```
 
-- `rx N pkts` … そのワーカー（＝そのキュー）が受信したパケット数。マルチキュー時に
-  フローがどのキューへ振り分けられているか（偏り）が分かります。
+- `rx N pkts` / `peak N pps` … そのワーカー（＝そのキュー）が受信した合計と、
+  1 秒窓での最大レート。マルチキュー時にフローがどのキューへ振り分けられているか
+  （偏り）と、そもそも負荷が乗っていたかが分かります。`rx-idle n/a` は
+  「毎秒 5000 pps 未満だった」という意味で、故障ではありません。
 - `off-cpu max` / `stalls >=1ms` … 1 秒ごとの窓で「スレッドが CPU 上に無かった
   時間」から「意図的な idle sleep」を差し引いた値。データプレーンの処理ではなく
   **lcore のスケジューリング**の問題を示します。`windows` は測定した窓の数で、
