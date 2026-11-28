@@ -3721,6 +3721,12 @@ int tr_engine_stats_text(struct tr_engine *e, char **out)
                     "mss-clamped %llu\n",
                     (unsigned long long)decap, (unsigned long long)reasm,
                     (unsigned long long)fail, (unsigned long long)mss);
+        if (frag)
+            fprintf(f,
+                    "  note: %llu fragments generated; inner frames larger "
+                    "than the tunnel MTU are split, which doubles the packet "
+                    "rate on the underlay\n",
+                    (unsigned long long)frag);
         /* Drop breakdown: only the reasons that actually fired.  This is what
          * separates "the underlay is full of packets we do not route" from
          * "our own frames are too big for the egress MTU". */
