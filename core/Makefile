@@ -19,6 +19,7 @@ PROF    := $(BUILD)/engine_prof
 AB      := $(BUILD)/engine_ab
 FRAGBENCH := $(BUILD)/frag_bench
 REASMBENCH := $(BUILD)/reasm_bench
+NEIGHBENCH := $(BUILD)/neigh_bench
 AB_BASE ?=
 AB_REF  := $(BUILD)/engine_ref.o
 
@@ -27,7 +28,7 @@ CFLAGS  += -std=gnu11 -Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-parameter \
            -D_GNU_SOURCE -DTR_VERSION=\"$(VERSION)\" -pthread -Isrc $(DPDK_CFLAGS)
 LDFLAGS += $(DPDK_LIBS) -pthread -ldl -lm
 
-.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run reasmbench reasmbench-run
+.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run reasmbench reasmbench-run neighbench neighbench-run
 all: $(BIN)
 
 $(OBJ)/%.o: src/%.c
@@ -108,7 +109,18 @@ $(REASMBENCH): bench/reasm_bench.c $(LIB)
 reasmbench: $(REASMBENCH)
 
 reasmbench-run: $(REASMBENCH)
-	$(REASMBENCH)
+	@mkdir -p $(ROOT)/run $(ROOT)/tmp
+	XDG_RUNTIME_DIR=$(ROOT)/run TMPDIR=$(ROOT)/tmp $(REASMBENCH)
+
+# Neighbour table microbenchmark (see bench/neigh_bench.c).
+$(NEIGHBENCH): bench/neigh_bench.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -o $@
+
+neighbench: $(NEIGHBENCH)
+
+neighbench-run: $(NEIGHBENCH)
+	$(NEIGHBENCH)
 
 test: $(TESTS)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp

@@ -10,6 +10,11 @@
 #include "reasm.h"
 #include "util.h"
 
+#include <rte_eal.h>
+#include <rte_errno.h>
+#include <rte_mbuf.h>
+#include <rte_mempool.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +107,58 @@ static double bench6(const uint8_t *payload, uint32_t plen, int nfrags,
     return best;
 }
 
+/* Same, but completing into an mbuf from the pool (what the engine does). */
+static double bench6_mbuf(struct rte_mempool *mp, const uint8_t *payload,
+                          uint32_t plen, int nfrags, const uint32_t *off,
+                          const uint32_t *flen)
+{
+    uint8_t hdr[40];
+    struct tr_ip src = {.family = TR_AF_INET6};
+    struct tr_ip dst = {.family = TR_AF_INET6};
+    double best = 0;
+
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 0x60;
+    hdr[4] = (uint8_t)(plen >> 8);
+    hdr[5] = (uint8_t)plen;
+    hdr[6] = 97;
+    hdr[7] = 64;
+
+    for (int r = 0; r < ROUNDS; r++) {
+        struct tr_reasm reasm;
+        uint64_t t0;
+        int done = 0;
+
+        tr_reasm_init(&reasm);
+        t0 = tsc_read();
+        for (int i = 0; i < ITERS; i++) {
+            struct tr_reasm_out out = {0};
+
+            for (int f = 0; f < nfrags; f++) {
+                int rc = tr_reasm6_input_mbuf(
+                    &reasm, 0, &src, &dst, (uint32_t)i, hdr[6], hdr, 40,
+                    off[f], off[f] + flen[f] < plen, payload + off[f], flen[f],
+                    1000 + (uint64_t)i, mp, 14, &out);
+                if (rc == 1) {
+                    rte_pktmbuf_free(out.mbuf);
+                    done++;
+                    break;
+                }
+            }
+        }
+        double cyc = (double)(tsc_read() - t0) / ITERS;
+        if (done != ITERS) {
+            fprintf(stderr, "reasm6 mbuf: only %d/%d completed\n", done, ITERS);
+            tr_reasm_fini(&reasm);
+            return -1;
+        }
+        if (best == 0 || cyc < best)
+            best = cyc;
+        tr_reasm_fini(&reasm);
+    }
+    return best;
+}
+
 static double bench4(const uint8_t *payload, uint32_t plen, int nfrags,
                      const uint32_t *off, const uint32_t *flen)
 {
@@ -154,11 +211,24 @@ static double bench4(const uint8_t *payload, uint32_t plen, int nfrags,
 
 int main(void)
 {
+    char *eal_argv[] = {"reasm_bench", "--no-huge", "--no-pci", "--lcores",
+                        "0",           "-m",        "512",       NULL};
+    struct rte_mempool *mp;
     static uint8_t payload[BIG_LEN];
     uint32_t off[TR_REASM_MAX_FRAGS], flen[TR_REASM_MAX_FRAGS];
     int nfrags;
     double cyc;
 
+    if (rte_eal_init(7, eal_argv) < 0) {
+        fprintf(stderr, "EAL init failed\n");
+        return 1;
+    }
+    mp = rte_pktmbuf_pool_create("reasm_pool", 16384, 256, 0, 10240,
+                                 rte_socket_id());
+    if (!mp) {
+        fprintf(stderr, "mempool: %s\n", rte_strerror(rte_errno));
+        return 1;
+    }
     memset(payload, 0x5a, sizeof(payload));
     printf("reassembly of a %d byte packet, best of %d rounds, %d packets\n\n",
            BIG_LEN, ROUNDS, ITERS);
@@ -168,13 +238,19 @@ int main(void)
     cyc = bench6(payload, BIG_LEN, nfrags, off, flen);
     if (cyc < 0)
         return 1;
-    report("ipv6 reasm", cyc, nfrags);
+    report("ipv6 malloc", cyc, nfrags);
+    cyc = bench6_mbuf(mp, payload, BIG_LEN, nfrags, off, flen);
+    if (cyc < 0)
+        return 1;
+    report("ipv6 mbuf", cyc, nfrags);
 
     nfrags = plan(BIG_LEN, (UNDER_MTU - 20) & ~7u, off, flen,
                   TR_REASM_MAX_FRAGS);
     cyc = bench4(payload, BIG_LEN, nfrags, off, flen);
     if (cyc < 0)
         return 1;
-    report("ipv4 reasm", cyc, nfrags);
+    report("ipv4 malloc", cyc, nfrags);
+    rte_mempool_free(mp);
+    rte_eal_cleanup();
     return 0;
 }

@@ -2190,6 +2190,112 @@ static int test_frag_forward(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+/* Receive-side reassembly: an EtherIP packet that arrives as two outer IPv6
+ * fragments has to be reassembled, decapsulated and forwarded. */
+static int test_reasm_rx(struct rte_mempool *mp, struct capture *cap)
+{
+    struct tr_config cfg, env_cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t eth0_mac[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t eth1_mac[6] = {0x02, 0, 0, 0, 0, 2};
+    const uint8_t tun_mac[6] = {0x02, 0, 0, 0, 0, 0xaa};
+    const uint8_t peer_mac[6] = {0x02, 0, 0, 0, 0, 0xbb};
+
+    setup_config(&cfg, &env);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address 2001:db8:1::2/64") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 198.51.100.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 encapsulation etherip6") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 remote 2001:db8:1::3") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 local-address 2001:db8:1::2") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 local-interface eth0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 address 10.0.0.1/30") == 0);
+    CHECK(set_mac(&cfg, "eth0", eth0_mac) == 0);
+    CHECK(set_mac(&cfg, "eth1", eth1_mac) == 0);
+    CHECK(set_mac(&cfg, "tun0", tun_mac) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 2,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+    tr_engine_config_copy(e, &env_cfg);
+    int eth0 = tr_config_find_const(&env_cfg, "eth0")->slot;
+    int eth1 = tr_config_find_const(&env_cfg, "eth1")->slot;
+
+    /* Teach the egress neighbour for the inner destination. */
+    struct in_addr spa, tpa;
+    inet_pton(AF_INET, "198.51.100.2", &spa);
+    inet_pton(AF_INET, "198.51.100.1", &tpa);
+    struct rte_mbuf *arp =
+        build_arp(mp, eth1_mac, peer_mac, 2, peer_mac, &spa, eth1_mac, &tpa);
+    CHECK(arp != NULL);
+    CHECK(tr_engine_input(e, 0, eth1, arp) == 0);
+    capture_reset(cap);
+
+    /* Inner frame: 1000 bytes, small enough for eth1 but making the outer
+     * packet exceed the 1000 byte fragment MTU below. */
+    static uint8_t payload[980];
+    memset(payload, 0x44, sizeof(payload));
+    struct tr_ip isrc, idst;
+    CHECK(tr_ip_parse("10.0.0.1", &isrc) == 0);
+    CHECK(tr_ip_parse("198.51.100.2", &idst) == 0);
+    struct rte_mbuf *inner = build_ipv4(mp, tun_mac, peer_mac, &isrc, &idst,
+                                        64, 17, payload, sizeof(payload), 21);
+    CHECK(inner != NULL);
+    struct in6_addr peer6, me6;
+    inet_pton(AF_INET6, "2001:db8:1::3", &peer6);
+    inet_pton(AF_INET6, "2001:db8:1::2", &me6);
+    struct rte_mbuf *outer =
+        build_outer_etherip6(mp, eth0_mac, peer_mac, &peer6, &me6, inner);
+    CHECK(outer != NULL);
+    rte_pktmbuf_free(inner);
+    uint32_t outer_len = rte_pktmbuf_pkt_len(outer);
+    uint8_t *outer_ip = mtod(outer) + 14;
+
+    /* Split the outer IP packet and inject the fragments in reverse order. */
+    struct tr_frag_packet frags[TR_FRAG_MAX_OUT];
+    int nf = tr_frag6(outer_ip, outer_len - 14, 1000, 0x99, frags,
+                      TR_FRAG_MAX_OUT);
+    CHECK(nf >= 2);
+    capture_reset(cap);
+    for (int i = nf - 1; i >= 0; i--) {
+        struct rte_mbuf *f = alloc_frame(mp, 14 + frags[i].len);
+        CHECK(f != NULL);
+        eth_fill(mtod(f), eth0_mac, peer_mac, 0x86dd);
+        memcpy(mtod(f) + 14, frags[i].data, frags[i].len);
+        free(frags[i].data);
+        CHECK(tr_engine_input(e, 0, eth0, f) == 0);
+    }
+    rte_pktmbuf_free(outer);
+
+    /* The inner packet must have been reassembled and forwarded on eth1. */
+    CHECK(cap->n == 1);
+    if (cap->n == 1) {
+        struct rte_mbuf *out = cap->m[0];
+        uint8_t *p = mtod(out);
+        CHECK(cap->slot[0] == eth1);
+        CHECK((p[12] << 8 | p[13]) == 0x0800);
+        CHECK(memcmp(p, peer_mac, 6) == 0);
+        CHECK(rte_pktmbuf_pkt_len(out) == 14 + 20 + sizeof(payload));
+        CHECK(memcmp(p + 14 + 20, payload, sizeof(payload)) == 0);
+    }
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 static int test_malformed(struct rte_mempool *mp, struct capture *cap)
 {
     struct tr_config cfg, env_cfg;
@@ -2288,6 +2394,7 @@ int main(void)
     rc |= test_ping(mp, &cap);
     rc |= test_ping6(mp, &cap);
     rc |= test_frag_forward(mp, &cap);
+    rc |= test_reasm_rx(mp, &cap);
     rc |= test_traceroute(mp, &cap);
     rc |= test_etherip4(mp, &cap);
     rc |= test_malformed(mp, &cap);

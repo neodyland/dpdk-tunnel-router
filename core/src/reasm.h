@@ -7,6 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Only forward declared: the fragmentation and reassembly entry points take
+ * an mbuf pool, but the FIB/reassembly tests link without DPDK headers. */
+struct rte_mempool;
+struct rte_mbuf;
+
 #define TR_REASM_MAX_ENTRIES 64
 #define TR_REASM_TIMEOUT_MS 10000
 #define TR_REASM_MAX_FRAGS 128
@@ -41,9 +46,13 @@ struct tr_reasm {
 };
 
 struct tr_reasm_out {
-    uint8_t *data;
+    uint8_t *data;  /* packet bytes (inside mbuf when `mbuf` is set) */
     uint32_t len;
     uint8_t family;
+    /* Set by the _mbuf variants: the completed packet lives in this mbuf,
+     * `headroom` bytes into it, and the caller owns it.  `data` is not
+     * allocated from the heap in that case, so do not free() it. */
+    struct rte_mbuf *mbuf;
 };
 
 void tr_reasm_init(struct tr_reasm *r);
@@ -63,6 +72,25 @@ int tr_reasm4_input(struct tr_reasm *r, int if_slot, const struct tr_ip *src,
                     uint32_t frag_off, bool more, const uint8_t *payload,
                     uint32_t payload_len, uint64_t now_ms,
                     struct tr_reasm_out *out);
+/* Same, but the completed packet is written directly into an mbuf from `mp`
+ * with `headroom` bytes reserved in front of it (for the caller's link
+ * header).  One copy of the payload instead of two plus a malloc. */
+int tr_reasm4_input_mbuf(struct tr_reasm *r, int if_slot,
+                         const struct tr_ip *src, const struct tr_ip *dst,
+                         uint16_t id, uint8_t proto, const uint8_t *header,
+                         uint32_t header_len, uint32_t frag_off, bool more,
+                         const uint8_t *payload, uint32_t payload_len,
+                         uint64_t now_ms, struct rte_mempool *mp,
+                         uint32_t headroom, struct tr_reasm_out *out);
+int tr_reasm6_input_mbuf(struct tr_reasm *r, int if_slot,
+                         const struct tr_ip *src, const struct tr_ip *dst,
+                         uint32_t id, uint8_t next_header,
+                         const uint8_t *unfrag, uint32_t unfrag_len,
+                         uint32_t frag_off, bool more, const uint8_t *payload,
+                         uint32_t payload_len, uint64_t now_ms,
+                         struct rte_mempool *mp, uint32_t headroom,
+                         struct tr_reasm_out *out);
+
 int tr_reasm6_input(struct tr_reasm *r, int if_slot, const struct tr_ip *src,
                     const struct tr_ip *dst, uint32_t id, uint8_t next_header,
                     const uint8_t *unfrag, uint32_t unfrag_len,
@@ -88,8 +116,6 @@ int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
  * Fragments are laid out at the start of the mbuf data area, so the caller
  * can prepend its link/outer headers as usual.  Returns the fragment count
  * (>=1), 0 when the packet already fits, or -1. */
-struct rte_mempool;
-struct rte_mbuf;
 int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
                    uint32_t mtu, uint32_t id, struct rte_mbuf **out,
                    int max_out);

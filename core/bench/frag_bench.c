@@ -192,6 +192,56 @@ static double run_reuse(struct rte_mempool *mp, const uint8_t *pkt,
     return best;
 }
 
+/* Same as run_reuse, plus the per-fragment link header that
+ * send_outer_frame_mac() prepends before the shared egress path.  The delta
+ * against run_reuse is the floor a "batched egress" could not remove. */
+static double run_reuse_send(struct rte_mempool *mp, const uint8_t *pkt,
+                             uint32_t len, int family, uint32_t *frags_out)
+{
+    struct rte_mbuf *first = rte_pktmbuf_alloc(mp);
+    struct rte_mbuf *frags[TR_FRAG_MAX_OUT];
+    double best = 0;
+
+    if (!first || !rte_pktmbuf_append(first, (uint16_t)len))
+        return -1;
+    memcpy(rte_pktmbuf_mtod(first, uint8_t *), pkt, len);
+    for (int r = 0; r < BENCH_ROUNDS; r++) {
+        uint64_t t0 = tsc_read();
+
+        for (int i = 0; i < BENCH_TOTAL; i++) {
+            int n;
+
+            rte_pktmbuf_reset(first);
+            first->pkt_len = len;
+            first->data_len = (uint16_t)(len < 56 ? len : 56);
+            memcpy(rte_pktmbuf_mtod(first, uint8_t *), pkt, len < 56 ? len : 56);
+            first->data_len = (uint16_t)len;
+            n = family == 4
+                    ? tr_frag4_mbufs_reuse(mp, first, UNDER_MTU, 0x4242, frags,
+                                           TR_FRAG_MAX_OUT)
+                    : tr_frag6_mbufs_reuse(mp, first, UNDER_MTU, 0x4242, frags,
+                                           TR_FRAG_MAX_OUT);
+            if (n <= 0)
+                return -1;
+            *frags_out = (uint32_t)n;
+            for (int j = 0; j < n; j++) {
+                uint8_t *p = (uint8_t *)rte_pktmbuf_prepend(frags[j], 14);
+                if (!p)
+                    return -1;
+                memset(p, 0, 14);
+                p[12] = 0x86;
+                p[13] = 0xdd;
+                rte_pktmbuf_free(frags[j]);
+            }
+        }
+        double cyc = (double)(tsc_read() - t0) / BENCH_TOTAL;
+        if (best == 0 || cyc < best)
+            best = cyc;
+    }
+    rte_pktmbuf_free(first);
+    return best;
+}
+
 static double run_new(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
                       int family, uint32_t *frags_out)
 {
@@ -330,6 +380,13 @@ int main(void)
                100.0 * (old_cyc - new_cyc) / old_cyc);
         printf("%-18s %8.1f%% faster (vs new)\n", "  reuse",
                100.0 * (new_cyc - reuse_net) / new_cyc);
+        uint32_t nf3 = 0;
+        double send_cyc = run_reuse_send(mp, cases[i].pkt, cases[i].len,
+                                         cases[i].family, &nf3);
+        snprintf(tag, sizeof(tag), "%s +eth", cases[i].tag);
+        report(tag, nf3, send_cyc);
+        printf("%-18s %8.1f cyc/pkt for the link header of every fragment\n",
+               "  link hdr cost", send_cyc - reuse_cyc);
         printf("\n");
     }
 

@@ -690,6 +690,14 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
   被覆バイト数は長さの和で求まる）し、16 KiB の作業バッファをパケット間で再利用。
   9000 byte パケット（7 断片）で **57,000 → 3,000 cyc/pkt（-95%）**
   （`make -C core reasmbench-run`）。
+- 完成パケットは **mbuf に直接書き込み**ます（`tr_reasm4/6_input_mbuf`）。従来は
+  `malloc` したバッファへコピーし、さらに mbuf へコピーしていました（9 KiB を 2 回）。
+  mbuf 版は 1 回のコピーで、`malloc`/`free` も不要（同ベンチで -9%、エンジン側は
+  `pkt_alloc` と 2 回目のコピーも消えるためさらに大きい）。
+- 近隣テーブルは 64 バケット × 8 エントリの有界探索（最悪 8 件、実測 44 → 77
+  cyc/call）で、per-worker キャッシュ（512 エントリ、2 秒 TTL）が前段にあるため
+  パケットパスでは原則ヒットします。**バケット探索の最適化は不要**と判断
+  （`make -C core neighbench-run`）。
 - 断片化は mbuf に直接書き込みます（`tr_frag4_mbufs` / `tr_frag6_mbufs`）。
   従来は断片ごとに `malloc` → ヘッダ+ペイロードをコピー → mbuf へもう一度
   コピー → `free` でしたが、ヒープ確保と 1 回のコピーを削除。9000 byte →
@@ -734,10 +742,12 @@ scripts/cargo.sh build --release --example driver_bench -p tunnel-driver
 ./build/rust/release/examples/driver_bench
 ```
 
-再組み立てのマイクロベンチマーク（overlay 9000 / underlay 1500）:
+再組み立てのマイクロベンチマーク（overlay 9000 / underlay 1500、malloc 版と
+mbuf 直接版）と、近隣テーブルの探索コスト:
 
 ```sh
 make -C core reasmbench-run
+make -C core neighbench-run
 ```
 
 断片化のマイクロベンチマーク（underlay 1500 / overlay 9000 など）:

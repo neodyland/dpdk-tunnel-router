@@ -2141,7 +2141,9 @@ static void reasm_output(struct tr_engine *e, int worker,
                          struct tr_runtime *rt, int ingress,
                          struct tr_reasm_out *out)
 {
-    struct rte_mbuf *m = pkt_alloc(e, ETH_HLEN + out->len);
+    /* The reassembler wrote the packet straight into this mbuf with
+     * ETH_HLEN bytes of zeroed headroom reserved in front of it. */
+    struct rte_mbuf *m = out->mbuf;
     struct tr_ip src = {0}, dst = {0};
     uint8_t *p;
     uint32_t l3off = ETH_HLEN;
@@ -2153,9 +2155,7 @@ static void reasm_output(struct tr_engine *e, int worker,
     if (if_slot_stats_valid(e, worker, ingress))
         atomic_fetch_add_explicit(&e->stats[ingress][worker].reasm_ok, 1,
                                   memory_order_relaxed);
-    memset(mtod(m), 0, ETH_HLEN);
-    memcpy(mtod(m) + ETH_HLEN, out->data, out->len);
-    p = mtod(m) + ETH_HLEN;
+    p = out->data;
     if (out->family == 4) {
         src.family = TR_AF_INET;
         dst.family = TR_AF_INET;
@@ -2169,7 +2169,6 @@ static void reasm_output(struct tr_engine *e, int worker,
     }
     process_outer(e, worker, rt, ingress, m, l3off, out->len, out->family,
                   &src, &dst);
-    free(out->data);
 }
 
 static void handle_arp(struct tr_engine *e, int worker,
@@ -2784,11 +2783,11 @@ static void l3_ingress(struct tr_engine *e, int worker,
             memcpy(&dst.u.v4, ip + 16, 4);
             if (frag_off || more) {
                 struct tr_reasm_out out = {0};
-                int rc = tr_reasm4_input(&e->reasm[worker], if_slot, &src, &dst,
-                                         (uint16_t)(ip[4] << 8 | ip[5]),
-                                         ip[9], ip, ihl, frag_off, more,
-                                         ip + ihl, total - ihl,
-                                         pkt_now(e, worker), &out);
+                int rc = tr_reasm4_input_mbuf(
+                    &e->reasm[worker], if_slot, &src, &dst,
+                    (uint16_t)(ip[4] << 8 | ip[5]), ip[9], ip, ihl, frag_off,
+                    more, ip + ihl, total - ihl, pkt_now(e, worker), e->mp,
+                    ETH_HLEN, &out);
                 if (rc == 1) {
                     reasm_output(e, worker, rt, if_slot, &out);
                 } else if (rc < 0) {
@@ -2842,9 +2841,11 @@ static void l3_ingress(struct tr_engine *e, int worker,
             dst.family = TR_AF_INET6;
             memcpy(&src.u.v6, ip + 8, 16);
             memcpy(&dst.u.v6, ip + 24, 16);
-            int rc = tr_reasm6_input(&e->reasm[worker], if_slot, &src, &dst, id, nh,
-                                     ip, 40, frag_off, more, ip + 48,
-                                     plen - 8, pkt_now(e, worker), &out);
+            int rc = tr_reasm6_input_mbuf(&e->reasm[worker], if_slot, &src,
+                                          &dst, id, nh, ip, 40, frag_off, more,
+                                          ip + 48, plen - 8,
+                                          pkt_now(e, worker), e->mp, ETH_HLEN,
+                                          &out);
             if (rc == 1)
                 reasm_output(e, worker, rt, if_slot, &out);
             else if (rc < 0 && if_slot_stats_valid(e, worker, if_slot))
