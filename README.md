@@ -686,6 +686,10 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
   ごとのカウンタで払い出します（共有 atomic なし）。
 - 断片 ID はパケットごとに一意（再組み立ての取り違え防止）。外側断片化の統計は
   1 パケット 1 回の加算に集約。
+- 再組み立ては断片ごとの `bitmap` 全走査を廃止（重なり拒否と重複無視があるため
+  被覆バイト数は長さの和で求まる）し、16 KiB の作業バッファをパケット間で再利用。
+  9000 byte パケット（7 断片）で **57,000 → 3,000 cyc/pkt（-95%）**
+  （`make -C core reasmbench-run`）。
 - 断片化は mbuf に直接書き込みます（`tr_frag4_mbufs` / `tr_frag6_mbufs`）。
   従来は断片ごとに `malloc` → ヘッダ+ペイロードをコピー → mbuf へもう一度
   コピー → `free` でしたが、ヒープ確保と 1 回のコピーを削除。9000 byte →
@@ -728,6 +732,12 @@ Rust ドライバのマイクロベンチマーク（encap / decap の cyc/pkt�
 ```sh
 scripts/cargo.sh build --release --example driver_bench -p tunnel-driver
 ./build/rust/release/examples/driver_bench
+```
+
+再組み立てのマイクロベンチマーク（overlay 9000 / underlay 1500）:
+
+```sh
+make -C core reasmbench-run
 ```
 
 断片化のマイクロベンチマーク（underlay 1500 / overlay 9000 など）:

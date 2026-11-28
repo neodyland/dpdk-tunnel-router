@@ -10,10 +10,19 @@
 
 #define REASM_MAX_PACKET 16384
 
+/* Clear an entry's bookkeeping but keep its payload buffer, so the next
+ * packet does not have to allocate 16 KiB again. */
+static void entry_reset(struct tr_reasm_entry *e)
+{
+    uint8_t *payload = e->payload;
+
+    memset(e, 0, sizeof(*e));
+    e->payload = payload;
+}
+
 static void entry_free(struct tr_reasm_entry *e)
 {
     free(e->payload);
-    free(e->bitmap);
     memset(e, 0, sizeof(*e));
 }
 
@@ -34,7 +43,7 @@ void tr_reasm_expire(struct tr_reasm *r, uint64_t now_ms)
         struct tr_reasm_entry *e = &r->entries[i];
         if (e->used && now_ms > e->last_seen &&
             now_ms - e->last_seen > TR_REASM_TIMEOUT_MS)
-            entry_free(e);
+            entry_reset(e);
     }
 }
 
@@ -62,7 +71,7 @@ static struct tr_reasm_entry *entry_get(struct tr_reasm *r, int if_slot,
     for (int i = 0; i < TR_REASM_MAX_ENTRIES; i++) {
         struct tr_reasm_entry *e = &r->entries[i];
         if (!e->used) {
-            memset(e, 0, sizeof(*e));
+            entry_reset(e);
             e->used = true;
             e->if_slot = if_slot;
             e->family = family;
@@ -75,7 +84,7 @@ static struct tr_reasm_entry *entry_get(struct tr_reasm *r, int if_slot,
         }
     }
     if (oldest) {
-        entry_free(oldest);
+        entry_reset(oldest);
         return entry_get(r, if_slot, family, src, dst, id, proto, now);
     }
     return NULL;
@@ -87,8 +96,7 @@ static int entry_prepare(struct tr_reasm_entry *e, uint32_t total)
         return -1;
     if (!e->payload) {
         e->payload = calloc(1, REASM_MAX_PACKET);
-        e->bitmap = calloc(1, REASM_MAX_PACKET);
-        if (!e->payload || !e->bitmap)
+        if (!e->payload)
             return -1;
     }
     return 0;
@@ -137,12 +145,9 @@ static int entry_add_fragment(struct tr_reasm_entry *e, uint32_t off,
     if (e->have_total && off + len > e->total_len)
         return -1;
     memcpy(e->payload + off, payload, len);
-    for (uint32_t i = 0; i < len; i++) {
-        if (!e->bitmap[off + i]) {
-            e->bitmap[off + i] = 1;
-            e->received++;
-        }
-    }
+    /* Fragments may not overlap (checked above) and exact duplicates return
+     * early, so the covered byte count is the sum of the fragment lengths. */
+    e->received += len;
     e->frags[e->nfrags].off = off;
     e->frags[e->nfrags].len = len;
     e->nfrags++;
@@ -236,7 +241,7 @@ int tr_reasm4_input(struct tr_reasm *r, int if_slot, const struct tr_ip *src,
         return -1;
     if (entry_complete(e)) {
         int rc = emit4(e, out);
-        entry_free(e);
+        entry_reset(e);
         return rc;
     }
     return 0;
@@ -266,7 +271,7 @@ int tr_reasm6_input(struct tr_reasm *r, int if_slot, const struct tr_ip *src,
         return -1;
     if (entry_complete(e)) {
         int rc = emit6(e, out);
-        entry_free(e);
+        entry_reset(e);
         return rc;
     }
     return 0;

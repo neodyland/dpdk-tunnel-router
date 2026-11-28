@@ -29,9 +29,7 @@ struct tr_reasm_entry {
     bool have_total;
     uint8_t header[256];
     uint32_t header_len;
-    uint8_t *payload;
-    uint8_t *bitmap;
-    uint32_t bitmap_len;
+    uint8_t *payload; /* kept across packets; freed by tr_reasm_fini() */
     uint32_t received;
     struct tr_reasm_frag frags[TR_REASM_MAX_FRAGS];
     int nfrags;

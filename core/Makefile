@@ -18,6 +18,7 @@ BENCH   := $(BUILD)/engine_bench
 PROF    := $(BUILD)/engine_prof
 AB      := $(BUILD)/engine_ab
 FRAGBENCH := $(BUILD)/frag_bench
+REASMBENCH := $(BUILD)/reasm_bench
 AB_BASE ?=
 AB_REF  := $(BUILD)/engine_ref.o
 
@@ -26,7 +27,7 @@ CFLAGS  += -std=gnu11 -Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-parameter \
            -D_GNU_SOURCE -DTR_VERSION=\"$(VERSION)\" -pthread -Isrc $(DPDK_CFLAGS)
 LDFLAGS += $(DPDK_LIBS) -pthread -ldl -lm
 
-.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run
+.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run reasmbench reasmbench-run
 all: $(BIN)
 
 $(OBJ)/%.o: src/%.c
@@ -98,6 +99,16 @@ fragbench: $(FRAGBENCH)
 fragbench-run: $(FRAGBENCH)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp
 	XDG_RUNTIME_DIR=$(ROOT)/run TMPDIR=$(ROOT)/tmp $(FRAGBENCH)
+
+# Reassembly microbenchmark (see bench/reasm_bench.c).
+$(REASMBENCH): bench/reasm_bench.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -o $@
+
+reasmbench: $(REASMBENCH)
+
+reasmbench-run: $(REASMBENCH)
+	$(REASMBENCH)
 
 test: $(TESTS)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp
