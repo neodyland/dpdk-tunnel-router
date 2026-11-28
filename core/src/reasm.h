@@ -84,4 +84,18 @@ int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
 int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
              struct tr_frag_packet *out, int max_out);
 
+/* Same, but the fragments are written straight into mbufs from `mp`.  This
+ * removes the malloc()/free() and the extra copy of the API above, which is
+ * what an overlay MTU much larger than the underlay MTU pays per packet.
+ * Fragments are laid out at the start of the mbuf data area, so the caller
+ * can prepend its link/outer headers as usual.  Returns the fragment count
+ * (>=1), 0 when the packet already fits, or -1. */
+struct rte_mempool;
+struct rte_mbuf;
+int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
+                   uint32_t mtu, struct rte_mbuf **out, int max_out);
+int tr_frag6_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
+                   uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                   int max_out);
+
 #endif

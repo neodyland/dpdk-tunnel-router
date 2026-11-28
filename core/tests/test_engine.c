@@ -2031,6 +2031,106 @@ static int test_ping6(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+/* IPv4 forwarding must fragment when the egress MTU is smaller than the
+ * packet and DF is clear.  This covers the mbuf-direct fragment path and the
+ * in-place Ethernet header of each fragment. */
+static int test_frag_forward(struct rte_mempool *mp, struct capture *cap)
+{
+    struct tr_config cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t eth0_mac[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t eth1_mac[6] = {0x02, 0, 0, 0, 0, 2};
+    const uint8_t peer_mac[6] = {0x02, 0, 0, 0, 0, 0xbb};
+    uint8_t payload[1400];
+
+    memset(payload, 0x33, sizeof(payload));
+    setup_config(&cfg, &env);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address 192.0.2.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 198.51.100.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 mtu 600") == 0);
+    CHECK(set_mac(&cfg, "eth0", eth0_mac) == 0);
+    CHECK(set_mac(&cfg, "eth1", eth1_mac) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 2,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+
+    struct in_addr spa, tpa;
+    inet_pton(AF_INET, "198.51.100.2", &spa);
+    inet_pton(AF_INET, "198.51.100.1", &tpa);
+    struct rte_mbuf *arp =
+        build_arp(mp, eth1_mac, peer_mac, 2, peer_mac, &spa, eth1_mac, &tpa);
+    CHECK(arp != NULL);
+    CHECK(tr_engine_input(e, 0, 1, arp) == 0);
+    capture_reset(cap);
+
+    struct tr_ip src, dst;
+    CHECK(tr_ip_parse("192.0.2.2", &src) == 0);
+    CHECK(tr_ip_parse("198.51.100.2", &dst) == 0);
+    /* 20 + 1400 bytes: the 600 byte egress MTU forces three fragments. */
+    const uint8_t host_mac[6] = {0x02, 0, 0, 0, 0, 0x99};
+    struct rte_mbuf *m = build_ipv4(mp, eth0_mac, host_mac, &src, &dst, 64, 17,
+                                    payload, sizeof(payload), 7);
+    CHECK(m != NULL);
+    /* Clear DF so the router may fragment, and fix the header checksum. */
+    mtod(m)[14 + 6] = 0;
+    mtod(m)[14 + 10] = 0;
+    mtod(m)[14 + 11] = 0;
+    uint16_t ic = ip_checksum(mtod(m) + 14, 20);
+    mtod(m)[14 + 10] = (uint8_t)(ic >> 8);
+    mtod(m)[14 + 11] = (uint8_t)ic;
+    CHECK(tr_engine_input(e, 0, 0, m) == 0);
+    CHECK(cap->n == 3);
+
+    /* Every fragment carries the resolved next-hop MAC and an IPv4 header
+     * whose fragment offset/MF flags describe the original payload. */
+    struct tr_reasm reasm;
+    tr_reasm_init(&reasm);
+    struct tr_reasm_out out = {0};
+    int complete = 0;
+    uint32_t seen = 0;
+
+    for (int i = 0; i < cap->n; i++) {
+        uint8_t *p = mtod(cap->m[i]);
+        uint32_t len = rte_pktmbuf_pkt_len(cap->m[i]);
+        CHECK(len > 14 + 20);
+        CHECK(memcmp(p, peer_mac, 6) == 0);
+        CHECK((p[12] << 8 | p[13]) == 0x0800);
+        uint8_t *ip = p + 14;
+        uint32_t ip_len = (uint32_t)(ip[2] << 8 | ip[3]);
+        uint16_t fo = (uint16_t)(ip[6] << 8 | ip[7]);
+        uint32_t frag_off = (uint32_t)(fo & 0x1fff) * 8;
+        bool more = (fo & 0x2000) != 0;
+        seen += ip_len - 20;
+        int rc = tr_reasm4_input(&reasm, 1, &src, &dst,
+                                 (uint16_t)(ip[4] << 8 | ip[5]), ip[9], ip, 20,
+                                 frag_off, more, ip + 20, ip_len - 20, 0,
+                                 &out);
+        CHECK(rc >= 0);
+        if (rc == 1) {
+            complete++;
+            CHECK(out.len == 20 + sizeof(payload));
+            CHECK(memcmp(out.data + 20, payload, sizeof(payload)) == 0);
+            free(out.data);
+        }
+    }
+    tr_reasm_fini(&reasm);
+    CHECK(complete == 1);
+    CHECK(seen == sizeof(payload));
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 static int test_malformed(struct rte_mempool *mp, struct capture *cap)
 {
     struct tr_config cfg, env_cfg;
@@ -2128,6 +2228,7 @@ int main(void)
     rc |= test_autoconf(mp, &cap);
     rc |= test_ping(mp, &cap);
     rc |= test_ping6(mp, &cap);
+    rc |= test_frag_forward(mp, &cap);
     rc |= test_traceroute(mp, &cap);
     rc |= test_etherip4(mp, &cap);
     rc |= test_malformed(mp, &cap);

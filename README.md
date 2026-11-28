@@ -675,6 +675,12 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
   `tr_ip4_cksum_ok()` を使う
 - IPv4 断片化のスローパス（128 個のフラグメント記述子 = 2 KiB のスタック）を
   別関数に分離し、通常の転送パスのスタックフレームを縮小
+- 断片化は mbuf に直接書き込みます（`tr_frag4_mbufs` / `tr_frag6_mbufs`）。
+  従来は断片ごとに `malloc` → ヘッダ+ペイロードをコピー → mbuf へもう一度
+  コピー → `free` でしたが、ヒープ確保と 1 回のコピーを削除。9000 byte →
+  1500 byte の分割で 45〜65% 高速（`make -C core fragbench-run`）。
+  TCP MSS クランプはフレーム単位の純関数に分離し、TCP 以外を先頭で棄却
+  （非 TCP で約 19 cyc/pkt、SYN の書き換えで約 63 cyc/pkt）
 - 転送時の宛先 MAC は next-hop 解決時に書かれるので、事前のゼロクリアを削除
 - RX バーストは長さ集計とパケット処理を 1 パスに統合
 - キャプチャ停止中は RX バーストごとの active 判定だけを行い、
@@ -695,6 +701,14 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
 - TX checksum offload は全ポートが `RTE_ETH_TX_OFFLOAD_IPV4_CKSUM` を
   広告する場合のみ有効化します。RX checksum offload は VLAN タグを保持し、
   転送パスで L4 checksum を検証しないため有効化していません。
+
+断片化のマイクロベンチマーク（underlay 1500 / overlay 9000 など）:
+
+```sh
+make -C core fragbench-run
+# Fragmentation: old (malloc + copy) vs new (mbuf direct), cycles per packet
+# MSS clamp: frame level cost of the fast reject and of the rewrite
+```
 
 簡易ベンチマークを実行できます。
 

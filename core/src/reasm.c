@@ -1,5 +1,8 @@
 #include "reasm.h"
 
+#include <rte_mbuf.h>
+#include <rte_mempool.h>
+
 #include "util.h"
 
 #include <stdlib.h>
@@ -269,10 +272,19 @@ int tr_reasm6_input(struct tr_reasm *r, int if_slot, const struct tr_ip *src,
     return 0;
 }
 
-int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
-             struct tr_frag_packet *out, int max_out)
+/* Fragment layout shared by the buffer and the mbuf variants: the same
+ * splitting arithmetic, two different destinations. */
+struct tr_frag_layout {
+    uint32_t hdr_len; /* bytes of IP header carried by every fragment */
+    uint32_t off;     /* payload offset in the original packet */
+    uint32_t plen;    /* payload bytes in this fragment */
+    bool more;
+};
+
+static int frag_plan4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
+                      struct tr_frag_layout *plan, int max_out)
 {
-    uint32_t ihl, total, payload_len, chunk, off;
+    uint32_t ihl, total, payload_len, chunk, off = 0;
     int n = 0;
 
     if (!pkt || len < 20 || (pkt[0] >> 4) != 4)
@@ -291,50 +303,46 @@ int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
     if (chunk < 8)
         return -1;
     payload_len = total - ihl;
-    off = 0;
     while (off < payload_len) {
         uint32_t nlen = payload_len - off;
-        bool more;
-        uint8_t *p;
 
         if (nlen > chunk)
             nlen = chunk;
-        more = off + nlen < payload_len;
         if (n >= max_out)
-            goto fail;
-        p = malloc(ihl + nlen);
-        if (!p)
-            goto fail;
-        memcpy(p, pkt, ihl);
-        uint32_t frag_total = ihl + nlen;
-        p[2] = (uint8_t)(frag_total >> 8);
-        p[3] = (uint8_t)frag_total;
-        uint16_t flags = (uint16_t)((more ? 0x2000 : 0) | (off / 8));
-        p[6] = (uint8_t)(flags >> 8);
-        p[7] = (uint8_t)flags;
-        p[10] = 0;
-        p[11] = 0;
-        uint16_t csum = tr_checksum16(p, ihl, 0);
-        p[10] = (uint8_t)(csum >> 8);
-        p[11] = (uint8_t)csum;
-        memcpy(p + ihl, pkt + ihl + off, nlen);
-        out[n].data = p;
-        out[n].len = frag_total;
+            return -1;
+        plan[n].hdr_len = ihl;
+        plan[n].off = off;
+        plan[n].plen = nlen;
+        plan[n].more = off + nlen < payload_len;
         n++;
         off += nlen;
     }
     return n;
-fail:
-    for (int i = 0; i < n; i++)
-        free(out[i].data);
-    return -1;
 }
 
-int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
-             struct tr_frag_packet *out, int max_out)
+static void frag_hdr4(const uint8_t *pkt, const struct tr_frag_layout *l,
+                      uint8_t *dst)
 {
-    uint32_t total, payload_len, chunk, off;
-    uint8_t next_header;
+    uint32_t total = l->hdr_len + l->plen;
+    uint16_t flags = (uint16_t)((l->more ? 0x2000u : 0u) | (l->off / 8));
+    uint16_t csum;
+
+    memcpy(dst, pkt, l->hdr_len);
+    dst[2] = (uint8_t)(total >> 8);
+    dst[3] = (uint8_t)total;
+    dst[6] = (uint8_t)(flags >> 8);
+    dst[7] = (uint8_t)flags;
+    dst[10] = 0;
+    dst[11] = 0;
+    csum = tr_checksum16(dst, l->hdr_len, 0);
+    dst[10] = (uint8_t)(csum >> 8);
+    dst[11] = (uint8_t)csum;
+}
+
+static int frag_plan6(const uint8_t *pkt, uint32_t len, uint32_t mtu,
+                      struct tr_frag_layout *plan, int max_out)
+{
+    uint32_t total, payload_len, chunk, off = 0;
     int n = 0;
 
     if (!pkt || len < 40 || (pkt[0] >> 4) != 6)
@@ -349,48 +357,181 @@ int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
     chunk = (mtu - 48) & ~7u;
     if (chunk < 8)
         return -1;
-    next_header = pkt[6];
     payload_len = total - 40;
-    off = 0;
-    if (!id)
-        id = tr_random_u32();
     while (off < payload_len) {
         uint32_t nlen = payload_len - off;
-        bool more;
-        uint8_t *p;
-        uint32_t plen;
 
         if (nlen > chunk)
             nlen = chunk;
-        more = off + nlen < payload_len;
         if (n >= max_out)
-            goto fail;
-        p = malloc(48 + nlen);
-        if (!p)
-            goto fail;
-        memcpy(p, pkt, 40);
-        plen = 8 + nlen;
-        p[4] = (uint8_t)(plen >> 8);
-        p[5] = (uint8_t)plen;
-        p[6] = 44; /* Fragment header */
-        p[40] = next_header;
-        p[41] = 0;
-        uint16_t fo = (uint16_t)((more ? 1u : 0u) | ((off / 8) << 3));
-        p[42] = (uint8_t)(fo >> 8);
-        p[43] = (uint8_t)fo;
-        p[44] = (uint8_t)(id >> 24);
-        p[45] = (uint8_t)(id >> 16);
-        p[46] = (uint8_t)(id >> 8);
-        p[47] = (uint8_t)id;
-        memcpy(p + 48, pkt + 40 + off, nlen);
-        out[n].data = p;
-        out[n].len = 48 + nlen;
+            return -1;
+        plan[n].hdr_len = 48; /* 40 byte base header + 8 byte fragment header */
+        plan[n].off = off;
+        plan[n].plen = nlen;
+        plan[n].more = off + nlen < payload_len;
         n++;
         off += nlen;
     }
     return n;
+}
+
+static void frag_hdr6(const uint8_t *pkt, const struct tr_frag_layout *l,
+                      uint32_t id, uint8_t *dst)
+{
+    uint32_t plen = 8 + l->plen;
+    uint16_t fo = (uint16_t)((l->more ? 1u : 0u) | ((l->off / 8) << 3));
+
+    memcpy(dst, pkt, 40);
+    dst[4] = (uint8_t)(plen >> 8);
+    dst[5] = (uint8_t)plen;
+    dst[6] = 44; /* fragment header */
+    dst[40] = pkt[6];
+    dst[41] = 0;
+    dst[42] = (uint8_t)(fo >> 8);
+    dst[43] = (uint8_t)fo;
+    dst[44] = (uint8_t)(id >> 24);
+    dst[45] = (uint8_t)(id >> 16);
+    dst[46] = (uint8_t)(id >> 8);
+    dst[47] = (uint8_t)id;
+}
+
+int tr_frag4(const uint8_t *pkt, uint32_t len, uint32_t mtu,
+             struct tr_frag_packet *out, int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    int n, i;
+
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    n = frag_plan4(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    for (i = 0; i < n; i++) {
+        uint32_t flen = plan[i].hdr_len + plan[i].plen;
+        uint8_t *p = malloc(flen);
+
+        if (!p)
+            goto fail;
+        frag_hdr4(pkt, &plan[i], p);
+        memcpy(p + plan[i].hdr_len, pkt + plan[i].hdr_len + plan[i].off,
+               plan[i].plen);
+        out[i].data = p;
+        out[i].len = flen;
+    }
+    return n;
 fail:
-    for (int i = 0; i < n; i++)
-        free(out[i].data);
+    for (int j = 0; j < i; j++)
+        free(out[j].data);
+    return -1;
+}
+
+int tr_frag6(const uint8_t *pkt, uint32_t len, uint32_t mtu, uint32_t id,
+             struct tr_frag_packet *out, int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    int n, i;
+
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    n = frag_plan6(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    if (!id)
+        id = tr_random_u32();
+    for (i = 0; i < n; i++) {
+        uint32_t flen = plan[i].hdr_len + plan[i].plen;
+        uint8_t *p = malloc(flen);
+
+        if (!p)
+            goto fail;
+        frag_hdr6(pkt, &plan[i], id, p);
+        memcpy(p + plan[i].hdr_len, pkt + 40 + plan[i].off, plan[i].plen);
+        out[i].data = p;
+        out[i].len = flen;
+    }
+    return n;
+fail:
+    for (int j = 0; j < i; j++)
+        free(out[j].data);
+    return -1;
+}
+
+/* Build one fragment straight in an mbuf data area: one copy of the payload,
+ * no heap allocation. */
+static struct rte_mbuf *frag_mbuf(struct rte_mempool *mp, uint32_t len)
+{
+    struct rte_mbuf *m = rte_pktmbuf_alloc(mp);
+
+    if (!m)
+        return NULL;
+    if (!rte_pktmbuf_append(m, (uint16_t)len)) {
+        rte_pktmbuf_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+int tr_frag4_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
+                   uint32_t mtu, struct rte_mbuf **out, int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    int n, i;
+
+    if (!mp)
+        return -1;
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    n = frag_plan4(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    for (i = 0; i < n; i++) {
+        uint32_t flen = plan[i].hdr_len + plan[i].plen;
+        struct rte_mbuf *m = frag_mbuf(mp, flen);
+
+        if (!m)
+            goto fail;
+        frag_hdr4(pkt, &plan[i], rte_pktmbuf_mtod(m, uint8_t *));
+        memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
+               pkt + plan[i].hdr_len + plan[i].off, plan[i].plen);
+        out[i] = m;
+    }
+    return n;
+fail:
+    for (int j = 0; j < i; j++)
+        rte_pktmbuf_free(out[j]);
+    return -1;
+}
+
+int tr_frag6_mbufs(struct rte_mempool *mp, const uint8_t *pkt, uint32_t len,
+                   uint32_t mtu, uint32_t id, struct rte_mbuf **out,
+                   int max_out)
+{
+    struct tr_frag_layout plan[TR_FRAG_MAX_OUT];
+    int n, i;
+
+    if (!mp)
+        return -1;
+    if (max_out > TR_FRAG_MAX_OUT)
+        max_out = TR_FRAG_MAX_OUT;
+    n = frag_plan6(pkt, len, mtu, plan, max_out);
+    if (n <= 0)
+        return n;
+    if (!id)
+        id = tr_random_u32();
+    for (i = 0; i < n; i++) {
+        uint32_t flen = plan[i].hdr_len + plan[i].plen;
+        struct rte_mbuf *m = frag_mbuf(mp, flen);
+
+        if (!m)
+            goto fail;
+        frag_hdr6(pkt, &plan[i], id, rte_pktmbuf_mtod(m, uint8_t *));
+        memcpy(rte_pktmbuf_mtod(m, uint8_t *) + plan[i].hdr_len,
+               pkt + 40 + plan[i].off, plan[i].plen);
+        out[i] = m;
+    }
+    return n;
+fail:
+    for (int j = 0; j < i; j++)
+        rte_pktmbuf_free(out[j]);
     return -1;
 }

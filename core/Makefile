@@ -17,6 +17,7 @@ TESTS   := $(patsubst tests/%.c,$(BUILD)/%,$(TEST_SRC))
 BENCH   := $(BUILD)/engine_bench
 PROF    := $(BUILD)/engine_prof
 AB      := $(BUILD)/engine_ab
+FRAGBENCH := $(BUILD)/frag_bench
 AB_BASE ?=
 AB_REF  := $(BUILD)/engine_ref.o
 
@@ -25,7 +26,7 @@ CFLAGS  += -std=gnu11 -Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-parameter \
            -D_GNU_SOURCE -DTR_VERSION=\"$(VERSION)\" -pthread -Isrc $(DPDK_CFLAGS)
 LDFLAGS += $(DPDK_LIBS) -pthread -ldl -lm
 
-.PHONY: all clean test tests bench prof prof-run ab ab-run
+.PHONY: all clean test tests bench prof prof-run ab ab-run fragbench fragbench-run
 all: $(BIN)
 
 $(OBJ)/%.o: src/%.c
@@ -86,6 +87,17 @@ ab: $(AB)
 ab-run: $(AB)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp
 	XDG_RUNTIME_DIR=$(ROOT)/run TMPDIR=$(ROOT)/tmp $(AB)
+
+# Fragmentation / MSS microbenchmark (see bench/frag_bench.c).
+$(FRAGBENCH): bench/frag_bench.c $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -o $@
+
+fragbench: $(FRAGBENCH)
+
+fragbench-run: $(FRAGBENCH)
+	@mkdir -p $(ROOT)/run $(ROOT)/tmp
+	XDG_RUNTIME_DIR=$(ROOT)/run TMPDIR=$(ROOT)/tmp $(FRAGBENCH)
 
 test: $(TESTS)
 	@mkdir -p $(ROOT)/run $(ROOT)/tmp

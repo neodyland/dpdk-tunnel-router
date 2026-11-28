@@ -1650,25 +1650,23 @@ static int underlay_next_hop(struct tr_engine *e, int worker,
     return -1;
 }
 
-static int mss_clamp_frame(struct tr_engine *e, int worker,
-                           struct tr_runtime *rt, const struct tr_tunnel_rt *t,
-                           int under_slot, struct rte_mbuf *m)
+/* Frame-level MSS clamping: rewrite the MSS option of a TCP SYN/SYN-ACK in
+ * place and fix the TCP checksum.  Pure function of the frame bytes, so the
+ * benchmark can measure it directly (see core/bench/frag_bench.c); the data
+ * plane reaches it through mss_clamp_frame().  Returns 1 when rewritten. */
+int tr_mss_clamp_frame(uint8_t *p, uint32_t len, uint16_t max_mss)
 {
-    uint8_t *p = mtod(m);
-    uint32_t len = mlen(m);
     uint32_t l3off = 14;
     uint8_t family;
     uint8_t *ip;
     uint32_t ip_hlen, total, tcp_off, tcp_len;
     uint8_t *tcp;
-    uint16_t max_mss, old_mss;
+    uint16_t old_mss;
     int mss_off = -1;
 
-    /* The rewrite touches bytes anywhere in the TCP header, so only a
-     * contiguous single-segment frame can be clamped safely. */
-    if (t->tcp_mss < 0 || len < 34 || !pkt_single(m))
+    if (len < 34)
         return 0;
-    if (len >= 18 && p[12] == 0x81 && p[13] == 0x00) {
+    if (p[12] == 0x81 && p[13] == 0x00) {
         l3off = 18;
         if (len < l3off + 20)
             return 0;
@@ -1676,18 +1674,21 @@ static int mss_clamp_frame(struct tr_engine *e, int worker,
     ip = p + l3off;
     family = ip[0] >> 4;
     if (family == 4) {
+        /* Reject non-TCP before touching anything else: this is the common
+         * case for every packet that leaves a tunnel. */
+        if (ip[9] != IPPROTO_TCP)
+            return 0;
         ip_hlen = (uint32_t)(ip[0] & 0x0f) * 4;
         total = (uint32_t)(ip[2] << 8 | ip[3]);
-        if (ip_hlen < 20 || total < ip_hlen ||
-            len < l3off + total || (ip[6] & 0x20) || (ip[6] & 0x1f) ||
-            ip[7])
-            return 0;
-        if (ip[9] != IPPROTO_TCP)
+        if (ip_hlen < 20 || total < ip_hlen || len < l3off + total ||
+            (ip[6] & 0x20) || (ip[6] & 0x1f) || ip[7])
             return 0;
         tcp_len = total - ip_hlen;
     } else if (family == 6) {
+        if (ip[6] != IPPROTO_TCP)
+            return 0;
         total = 40u + (uint32_t)(ip[4] << 8 | ip[5]);
-        if (len < l3off + total || ip[6] != IPPROTO_TCP)
+        if (len < l3off + total)
             return 0;
         ip_hlen = 40;
         tcp_len = total - 40;
@@ -1725,22 +1726,6 @@ static int mss_clamp_frame(struct tr_engine *e, int worker,
     if (mss_off < 0)
         return 0;
     old_mss = (uint16_t)(tcp[mss_off] << 8 | tcp[mss_off + 1]);
-    if (t->tcp_mss > 0) {
-        max_mss = (uint16_t)t->tcp_mss;
-    } else {
-        const struct tr_iface *under = rt_iface(rt, under_slot);
-        if (!under || under->mtu < 100)
-            return 0;
-        /* outer IP packet = outer header (IP + EtherIP)
-         *                 + inner Ethernet header
-         *                 + inner IP header + TCP header + MSS  */
-        int inner_hdr = family == 4 ? 40 : 60; /* inner IP + TCP */
-        int outer_hdr = t->family == 4 ? 22 : 42;
-        int v = (int)under->mtu - outer_hdr - ETH_HLEN - inner_hdr;
-        if (v < 64)
-            v = 64;
-        max_mss = (uint16_t)v;
-    }
     if (old_mss <= max_mss)
         return 0;
     tcp[mss_off] = (uint8_t)(max_mss >> 8);
@@ -1752,16 +1737,67 @@ static int mss_clamp_frame(struct tr_engine *e, int worker,
     if (family == 4) {
         sum = checksum_add_pseudo4(0, ip + 12, ip + 16, IPPROTO_TCP,
                                    (uint16_t)tcp_len);
-        sum = tr_checksum_add(sum, tcp, tcp_len);
-        csum = tr_checksum16_finish(sum);
     } else {
         sum = checksum_add_pseudo6(0, ip + 8, ip + 24, IPPROTO_TCP,
                                    (uint16_t)tcp_len);
-        sum = tr_checksum_add(sum, tcp, tcp_len);
-        csum = tr_checksum16_finish(sum);
     }
+    sum = tr_checksum_add(sum, tcp, tcp_len);
+    csum = tr_checksum16_finish(sum);
     tcp[16] = (uint8_t)(csum >> 8);
     tcp[17] = (uint8_t)csum;
+    return 1;
+}
+
+/* Data-plane wrapper: reject early, compute the policy MSS for this tunnel,
+ * then rewrite the frame.  The protocol test comes first because the vast
+ * majority of the packets leaving a tunnel are not TCP handshakes. */
+static int mss_clamp_frame(struct tr_engine *e, int worker,
+                           struct tr_runtime *rt, const struct tr_tunnel_rt *t,
+                           int under_slot, struct rte_mbuf *m)
+{
+    uint8_t *p = mtod(m);
+    uint32_t len = mlen(m);
+    uint32_t l3off = 14;
+    uint16_t max_mss;
+
+    /* The rewrite touches bytes anywhere in the TCP header, so only a
+     * contiguous single-segment frame can be clamped safely. */
+    if (t->tcp_mss < 0 || len < 34 || !pkt_single(m))
+        return 0;
+    if (p[12] == 0x81 && p[13] == 0x00) {
+        l3off = 18;
+        if (len < l3off + 20)
+            return 0;
+    }
+    if ((p[l3off] >> 4) == 4) {
+        if (len < l3off + 20 || p[l3off + 9] != IPPROTO_TCP)
+            return 0;
+    } else if ((p[l3off] >> 4) == 6) {
+        if (len < l3off + 40 || p[l3off + 6] != IPPROTO_TCP)
+            return 0;
+    } else {
+        return 0;
+    }
+    if (t->tcp_mss > 0) {
+        max_mss = (uint16_t)t->tcp_mss;
+    } else {
+        const struct tr_iface *under = rt_iface(rt, under_slot);
+        int outer_hdr, inner_hdr, v;
+
+        if (!under || under->mtu < 100)
+            return 0;
+        /* outer IP packet = outer header (IP + EtherIP)
+         *                 + inner Ethernet header
+         *                 + inner IP header + TCP header + MSS  */
+        inner_hdr = (p[l3off] >> 4) == 4 ? 40 : 60; /* inner IP + TCP */
+        outer_hdr = t->family == 4 ? 22 : 42;
+        v = (int)under->mtu - outer_hdr - ETH_HLEN - inner_hdr;
+        if (v < 64)
+            v = 64;
+        max_mss = (uint16_t)v;
+    }
+    if (!tr_mss_clamp_frame(p, len, max_mss))
+        return 0;
     if (if_slot_stats_valid(e, worker, under_slot))
         atomic_fetch_add_explicit(&e->stats[under_slot][worker].mss_clamped,
                                   1, memory_order_relaxed);
@@ -1897,32 +1933,28 @@ static void tunnel_send(struct tr_engine *e, int worker,
         send_outer_frame(e, worker, rt, under_slot, m, &next_hop, t->family);
         return;
     }
-    /* Overlay MTU exceeds the underlay MTU: fragment the outer packet. */
-    struct tr_frag_packet frags[TR_FRAG_MAX_OUT];
+    /* Overlay MTU exceeds the underlay MTU: fragment the outer packet.
+     * The fragments are written straight into mbufs, so this path no longer
+     * allocates from the heap or copies each fragment twice. */
+    struct rte_mbuf *fmbufs[TR_FRAG_MAX_OUT];
     int nf;
     if (t->family == 4)
-        nf = tr_frag4(mtod(m), len, under_mtu, frags, TR_FRAG_MAX_OUT);
+        nf = tr_frag4_mbufs(e->mp, mtod(m), len, under_mtu, fmbufs,
+                            TR_FRAG_MAX_OUT);
     else
-        nf = tr_frag6(mtod(m), len, under_mtu, flow.tunnel_id, frags,
-                      TR_FRAG_MAX_OUT);
+        nf = tr_frag6_mbufs(e->mp, mtod(m), len, under_mtu, flow.tunnel_id,
+                            fmbufs, TR_FRAG_MAX_OUT);
     rte_pktmbuf_free(m);
     if (nf <= 0) {
         stats_drop_reason(e, worker, if_slot, TR_DROP_FRAG);
         return;
     }
     for (int i = 0; i < nf; i++) {
-        struct rte_mbuf *fm = pkt_alloc(e, frags[i].len);
-        if (!fm) {
-            free(frags[i].data);
-            stats_drop_reason(e, worker, if_slot, TR_DROP_FRAG);
-            continue;
-        }
-        memcpy(mtod(fm), frags[i].data, frags[i].len);
-        free(frags[i].data);
         if (if_slot_stats_valid(e, worker, if_slot))
             atomic_fetch_add_explicit(&e->stats[if_slot][worker].frag_tx, 1,
                                       memory_order_relaxed);
-        send_outer_frame(e, worker, rt, under_slot, fm, &next_hop, t->family);
+        send_outer_frame(e, worker, rt, under_slot, fmbufs[i], &next_hop,
+                         t->family);
     }
 }
 
@@ -2409,8 +2441,11 @@ static __attribute__((noinline)) void forward4_fragment(
     const struct tr_iface *egress, struct rte_mbuf *m, const uint8_t *ip,
     uint32_t ip_len, const struct tr_ip *next_hop)
 {
-    struct tr_frag_packet frags[TR_FRAG_MAX_OUT];
-    int nf = tr_frag4(ip, ip_len, egress->mtu, frags, TR_FRAG_MAX_OUT);
+    /* Fragments are built directly in mbufs (no heap allocation, one copy).
+     * The Ethernet header is prepended in place. */
+    struct rte_mbuf *frag_m[TR_FRAG_MAX_OUT];
+    int nf = tr_frag4_mbufs(e->mp, ip, ip_len, egress->mtu, frag_m,
+                            TR_FRAG_MAX_OUT);
 
     if (nf <= 0) {
         stats_drop_reason(e, worker, in_slot, TR_DROP_FRAG);
@@ -2418,17 +2453,18 @@ static __attribute__((noinline)) void forward4_fragment(
         return;
     }
     for (int i = 0; i < nf; i++) {
-        struct rte_mbuf *frag_m = pkt_alloc(e, ETH_HLEN + frags[i].len);
-        if (!frag_m) {
-            free(frags[i].data);
+        uint8_t *fp;
+
+        if (pkt_prepend(frag_m[i], ETH_HLEN)) {
+            rte_pktmbuf_free(frag_m[i]);
             continue;
         }
-        memcpy(mtod(frag_m) + ETH_HLEN, frags[i].data, frags[i].len);
-        free(frags[i].data);
-        memcpy(mtod(frag_m) + 6, egress->mac, 6);
-        mtod(frag_m)[12] = ETH_TYPE_IPV4 >> 8;
-        mtod(frag_m)[13] = ETH_TYPE_IPV4 & 0xff;
-        resolve_and_send_at(e, worker, rt, egress, next_hop, frag_m);
+        fp = mtod(frag_m[i]);
+        memcpy(fp + 6, egress->mac, 6);
+        memset(fp, 0, 6);
+        fp[12] = ETH_TYPE_IPV4 >> 8;
+        fp[13] = ETH_TYPE_IPV4 & 0xff;
+        resolve_and_send_at(e, worker, rt, egress, next_hop, frag_m[i]);
     }
     rte_pktmbuf_free(m);
 }

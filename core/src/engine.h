@@ -68,6 +68,12 @@ void tr_engine_destroy(struct tr_engine *e);
 void tr_engine_set_tx(struct tr_engine *e, tr_tx_fn tx, void *arg);
 void tr_engine_set_tx_ipv4_cksum(struct tr_engine *e, bool enabled);
 
+/* Rewrite the MSS option of a TCP SYN/SYN-ACK frame in place and fix the TCP
+ * checksum.  Pure function of the frame bytes; the data plane calls it through
+ * its tunnel/egress policy, and core/bench measures it directly.
+ * Returns 1 when the frame was rewritten. */
+int tr_mss_clamp_frame(uint8_t *p, uint32_t len, uint16_t max_mss);
+
 /* Report frames the TX callback could not hand to the PMD (a full TX ring).
  * `worker` follows the same convention as the TX callback: a worker index, or
  * e->workers for control-plane traffic. */
