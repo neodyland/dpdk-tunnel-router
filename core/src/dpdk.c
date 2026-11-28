@@ -433,11 +433,15 @@ static inline uint64_t thread_cpu_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* An off-CPU window closes after this many busy iterations or after this much
- * wall time, whichever comes first: sparse traffic must still produce a
- * measurement instead of never completing a window. */
-#define TR_OFFCPU_WINDOW_ITERS 64
-#define TR_OFFCPU_WINDOW_MS 8
+/* The worker keeps a 1-second accounting window.  Within it, time the thread
+ * was not on a CPU (wall clock minus thread CPU time) is off-CPU; the time the
+ * worker deliberately spent in the idle sleep is subtracted, so what is left
+ * is time the OS took the lcore away.  The same window tracks the longest
+ * interval without a packet while traffic was flowing, which distinguishes
+ * "our lcore did not run" from "the packets were not delivered to us" (vhost /
+ * host side, or the upstream queue). */
+#define TR_PERF_WINDOW_MS 1000
+#define TR_PERF_LOADED_PKTS 1000 /* packets/s that counts as loaded traffic */
 
 static int worker_main(void *arg)
 {
@@ -447,12 +451,15 @@ static int worker_main(void *arg)
     struct rte_mbuf *bufs[TR_RX_BURST];
     unsigned idle_loops = 0;
     const uint64_t tsc_hz = rte_get_tsc_hz();
+    const uint64_t us_cycles = tsc_hz / 1000000;
+    const uint64_t win_cycles = tsc_hz / (1000 / TR_PERF_WINDOW_MS);
+    const uint64_t flow_cycles = tsc_hz / 10; /* flow is "active" for 100 ms */
     const uint64_t measure_after = rte_rdtsc() + tsc_hz; /* skip warm-up */
-    const uint64_t win_cycles = tsc_hz / (1000 / TR_OFFCPU_WINDOW_MS);
     uint64_t win_start_tsc = rte_rdtsc();
     uint64_t win_start_cpu = thread_cpu_ns();
-    unsigned win_iters = 0;
-    bool in_window = false;
+    uint64_t win_sleep_ns = 0; /* deliberate idle sleep */
+    uint64_t win_pkts = 0;
+    uint64_t win_gap_us = 0;
     uint64_t last_rx_tsc = 0;
 
     while (!atomic_load_explicit(&d->stop, memory_order_relaxed)) {
@@ -473,72 +480,71 @@ static int worker_main(void *arg)
             did_work = true;
             idle_loops = 0;
             last_rx_tsc = rte_rdtsc();
+            win_pkts += n;
             tr_engine_input_burst(d->engine, worker, if_slot, bufs, n);
             tx_flush_all(d, worker);
         }
         if (!did_work) {
-            /* A gap only counts while a flow is still active (last packet less
-             * than 100 ms ago); otherwise idle time would dominate. */
-            if (last_rx_tsc && tsc_hz) {
-                uint64_t now_tsc = rte_rdtsc();
-                uint64_t since = now_tsc - last_rx_tsc;
-                if (since < tsc_hz / 10) {
-                    uint64_t gap_us = since / (tsc_hz / 1000000);
-                    if (gap_us > atomic_load_explicit(&d->rx_gap_max_us[worker],
-                                                     memory_order_relaxed))
-                        atomic_store_explicit(&d->rx_gap_max_us[worker],
-                                              gap_us, memory_order_relaxed);
+            /* Only count a gap while traffic is still flowing; a pause in the
+             * offered load is not an anomaly. */
+            if (last_rx_tsc && us_cycles) {
+                uint64_t since = rte_rdtsc() - last_rx_tsc;
+                if (since < flow_cycles) {
+                    uint64_t gap_us = since / us_cycles;
+                    if (gap_us > win_gap_us)
+                        win_gap_us = gap_us;
                 }
             }
-            /* Drop a partial window: otherwise the time the worker spent idle
-             * (up to 20 us per sleep) would be counted as off-CPU time. */
-            in_window = false;
             tx_flush_all(d, worker);
-            if (idle_loops++ < 64)
+            if (idle_loops++ < 64) {
                 rte_pause();
-            else
+            } else {
+                uint64_t s0 = rte_rdtsc();
                 rte_delay_us_block(20);
+                if (us_cycles)
+                    win_sleep_ns +=
+                        (rte_rdtsc() - s0) * 1000000000ull / tsc_hz;
+            }
+        }
+
+        /* Close the accounting window once per second. */
+        uint64_t now_tsc = rte_rdtsc();
+        if (now_tsc - win_start_tsc < win_cycles)
             continue;
-        }
-        if (!in_window) {
-            in_window = true;
-            win_start_tsc = rte_rdtsc();
-            win_start_cpu = thread_cpu_ns();
-            win_iters = 0;
-        }
-        /* Account off-CPU time over a short window of busy iterations. */
-        if (++win_iters >= TR_OFFCPU_WINDOW_ITERS ||
-            rte_rdtsc() - win_start_tsc >= win_cycles) {
-            uint64_t now_tsc = rte_rdtsc();
-            uint64_t wall_ns = tsc_hz
-                                   ? (now_tsc - win_start_tsc) * 1000000000ull /
-                                         tsc_hz
-                                   : 0;
-            uint64_t cpu_ns = thread_cpu_ns() - win_start_cpu;
-            if (now_tsc > measure_after) {
-                atomic_fetch_add_explicit(&d->offcpu_windows[worker], 1,
+        uint64_t wall_ns = tsc_hz ? (now_tsc - win_start_tsc) * 1000000000ull /
+                                        tsc_hz
+                                  : 0;
+        uint64_t cpu_ns = thread_cpu_ns() - win_start_cpu;
+        uint64_t off_ns = 0;
+        if (wall_ns > cpu_ns + win_sleep_ns)
+            off_ns = wall_ns - cpu_ns - win_sleep_ns;
+        if (now_tsc > measure_after) {
+            uint64_t off_us = off_ns / 1000;
+            atomic_fetch_add_explicit(&d->offcpu_windows[worker], 1,
+                                      memory_order_relaxed);
+            if (off_us > atomic_load_explicit(&d->offcpu_max_us[worker],
+                                              memory_order_relaxed))
+                atomic_store_explicit(&d->offcpu_max_us[worker], off_us,
+                                      memory_order_relaxed);
+            if (off_us >= 1000)
+                atomic_fetch_add_explicit(&d->offcpu_stalls[worker], 1,
                                           memory_order_relaxed);
-            }
-            if (now_tsc > measure_after && wall_ns > cpu_ns) {
-                uint64_t off_us = (wall_ns - cpu_ns) / 1000;
-                if (off_us > atomic_load_explicit(&d->offcpu_max_us[worker],
-                                                 memory_order_relaxed))
-                    atomic_store_explicit(&d->offcpu_max_us[worker], off_us,
-                                          memory_order_relaxed);
-                if (off_us >= 1000)
-                    atomic_fetch_add_explicit(&d->offcpu_stalls[worker], 1,
-                                              memory_order_relaxed);
-            }
-            win_start_tsc = now_tsc;
-            win_start_cpu = thread_cpu_ns();
-            win_iters = 0;
+            /* rx-idle is only meaningful while the port is actually loaded. */
+            if (win_pkts >= TR_PERF_LOADED_PKTS &&
+                win_gap_us > atomic_load_explicit(&d->rx_gap_max_us[worker],
+                                                  memory_order_relaxed))
+                atomic_store_explicit(&d->rx_gap_max_us[worker], win_gap_us,
+                                      memory_order_relaxed);
         }
+        win_start_tsc = now_tsc;
+        win_start_cpu = thread_cpu_ns();
+        win_sleep_ns = 0;
+        win_pkts = 0;
+        win_gap_us = 0;
     }
     tx_flush_all(d, worker);
     return 0;
 }
-
-int tr_engine_start_workers(struct tr_engine *e); /* not used */
 
 int tr_dpdk_launch_workers(struct tr_dpdk *d)
 {
@@ -634,13 +640,12 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
         uint64_t rx_gap = atomic_load_explicit(&d->rx_gap_max_us[w],
                                               memory_order_relaxed);
         if (windows == 0)
-            fprintf(f, "worker %d: off-cpu n/a (no busy window measured "
-                       "yet), rx-idle max %llu us\n", w,
-                    (unsigned long long)rx_gap);
+            fprintf(f, "worker %d: off-cpu n/a (no window measured yet), "
+                       "rx-idle n/a\n", w);
         else
             fprintf(f,
-                    "worker %d: off-cpu max %llu us, stalls >=1ms %llu "
-                    "(windows %llu), rx-idle max %llu us\n",
+                    "worker %d: off-cpu max %llu us (stalls >=1ms %llu, "
+                    "windows %llu), rx-idle max %llu us when loaded\n",
                     w, (unsigned long long)max_us,
                     (unsigned long long)stalls, (unsigned long long)windows,
                     (unsigned long long)rx_gap);
