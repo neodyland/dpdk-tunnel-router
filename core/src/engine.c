@@ -4101,6 +4101,19 @@ int tr_engine_show(struct tr_engine *e, int argc, char **argv, char **out)
                         ? e->rt->cfg.ifaces[t->local_if_slot].name
                         : "fib",
                     iface->mtu, iface->tunnel.tcp_mss);
+            if (t->local_if_slot >= 0 && t->remote.family) {
+                struct tr_ip nh;
+                if (underlay_next_hop(e, e->workers, e->rt,
+                                      t->local_if_slot, &t->remote, &nh) == 0) {
+                    char nhbuf[96];
+                    tr_ip_ntop(&nh, nhbuf, sizeof(nhbuf));
+                    fprintf(f, "  underlay-route: %s via %s\n",
+                            e->rt->cfg.ifaces[t->local_if_slot].name, nhbuf);
+                } else {
+                    fprintf(f, "  underlay-route: unresolved on %s\n",
+                            e->rt->cfg.ifaces[t->local_if_slot].name);
+                }
+            }
         }
         pthread_rwlock_unlock(&e->rt_lock);
         fclose(f);

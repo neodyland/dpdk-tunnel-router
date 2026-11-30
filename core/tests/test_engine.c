@@ -1215,6 +1215,68 @@ static int test_vlan(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+static int test_local_many(struct rte_mempool *mp, struct capture *cap)
+{
+    struct tr_config cfg, env_cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t eth0_mac[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t eth1_mac[6] = {0x02, 0, 0, 0, 0, 2};
+    const uint8_t eth2_mac[6] = {0x02, 0, 0, 0, 0, 3};
+    const uint8_t peer_mac[6] = {0x02, 0, 0, 0, 0, 0xee};
+
+    setup_config(&cfg, &env);
+    env.n_ports = 4;
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address 2001:db8:0::1/64") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 2001:db8:1::1/64") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth2 port 2") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth2 address 2001:db8:2::1/64") == 0);
+    CHECK(set_mac(&cfg, "eth0", eth0_mac) == 0);
+    CHECK(set_mac(&cfg, "eth1", eth1_mac) == 0);
+    CHECK(set_mac(&cfg, "eth2", eth2_mac) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 4,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+    tr_engine_config_copy(e, &env_cfg);
+    int eth1 = tr_config_find_const(&env_cfg, "eth1")->slot;
+
+    struct in6_addr src, dst;
+    inet_pton(AF_INET6, "2001:db8:1::2", &src);
+    inet_pton(AF_INET6, "2001:db8:1::1", &dst);
+    uint8_t icmp[16] = {128, 0, 0, 0, 0, 1, 0, 1,
+                        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47};
+    uint32_t sum = csum_add(0, (const uint8_t *)&src, 16);
+    sum = csum_add(sum, (const uint8_t *)&dst, 16);
+    sum += 16;
+    sum += 58;
+    sum = csum_add(sum, icmp, sizeof(icmp));
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    uint16_t c = (uint16_t)~sum;
+    icmp[2] = (uint8_t)(c >> 8);
+    icmp[3] = (uint8_t)c;
+    struct rte_mbuf *m = build_ipv6(mp, eth1_mac, peer_mac, &src, &dst, 64, 58,
+                                    icmp, sizeof(icmp));
+    CHECK(m != NULL);
+    capture_reset(cap);
+    CHECK(tr_engine_input(e, 0, eth1, m) == 0);
+    CHECK(cap->n == 1);
+    CHECK((mtod(cap->m[0])[12] << 8 | mtod(cap->m[0])[13]) == 0x86dd);
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 static int test_qinq(struct rte_mempool *mp, struct capture *cap)
 {
     struct tr_config cfg, env_cfg;
@@ -2389,6 +2451,7 @@ int main(void)
     rc |= test_vlan(mp, &cap);
     rc |= test_vlan_autoconf(mp, &cap);
     rc |= test_qinq(mp, &cap);
+    rc |= test_local_many(mp, &cap);
     rc |= test_bridge(mp, &cap);
     rc |= test_autoconf(mp, &cap);
     rc |= test_ping(mp, &cap);
