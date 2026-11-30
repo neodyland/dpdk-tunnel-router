@@ -171,6 +171,8 @@ struct tr_runtime {
     struct tr_vlan_map_entry vlan_map[TR_VLAN_MAP_SIZE];
     int tunnel_head[TR_TUNNEL_HASH_SIZE];
     int16_t tunnel_next[TR_MAX_IFACES];
+    struct tr_ip if_default_via[TR_MAX_IFACES];
+    bool if_default_valid[TR_MAX_IFACES];
 };
 
 /* The IPv4 route cache holds the whole entry in 16 bytes, so the 1024-entry
@@ -686,6 +688,14 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
     if (tr_fib_build(&rt->fib, &rt->cfg, extras, nextras, err, errlen)) {
         runtime_free(rt);
         return -1;
+    }
+    for (int i = 0; i < rt->fib.nroutes; i++) {
+        const struct tr_fib_route *r = &rt->fib.routes[i];
+        if (r->prefix.plen == 0 && r->has_via && r->if_slot >= 0 &&
+            r->if_slot < TR_MAX_IFACES) {
+            rt->if_default_via[r->if_slot] = r->via;
+            rt->if_default_valid[r->if_slot] = true;
+        }
     }
     *out = rt;
     return 0;
@@ -1631,12 +1641,28 @@ static int underlay_next_hop(struct tr_engine *e, int worker,
 
     if (fib_lookup_cached(e, worker, rt, remote, &res) == 0 &&
         res.route->if_slot >= 0) {
-        if (res.route->connected)
-            *next_hop = *remote;
-        else if (res.route->has_via)
-            *next_hop = res.route->via;
-        else
-            *next_hop = *remote;
+        if (res.route->if_slot == if_slot) {
+            if (res.route->connected)
+                *next_hop = *remote;
+            else if (res.route->has_via)
+                *next_hop = res.route->via;
+            else
+                *next_hop = *remote;
+            return 0;
+        }
+        /* A second interface can own the global best default route.  A
+         * tunnel pinned to this interface must use that interface's own
+         * default, otherwise outer packets are sent to the wrong gateway. */
+        if (rt->if_default_valid[if_slot] &&
+            rt->if_default_via[if_slot].family == remote->family) {
+            *next_hop = rt->if_default_via[if_slot];
+            return 0;
+        }
+        return -1;
+    }
+    if (rt->if_default_valid[if_slot] &&
+        rt->if_default_via[if_slot].family == remote->family) {
+        *next_hop = rt->if_default_via[if_slot];
         return 0;
     }
     /* A pinned local-interface may be a point-to-point link with no

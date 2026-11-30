@@ -554,6 +554,11 @@ routerctl set interfaces tunnel tun0 address 10.0.0.1/30
 インタフェース（Ethernet / VLAN）を固定します。省略時は remote への FIB
 ルートで決まります。
 
+複数のアンダーレイインタフェースが RA などで default route を持つ場合、
+`local-interface` 付きトンネルはそのインタフェース自身の default route を
+使います。別インタフェースの default route に引きずられて、誤った
+next-hop を固定インタフェースから送ることはありません。
+
 反対側は local/remote を入れ替えてください。`etherip6` は外側 IPv6 のみ、
 `etherip` は外側 IPv4/IPv6 の両方を受け付けます。
 
