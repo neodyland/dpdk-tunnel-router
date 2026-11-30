@@ -521,24 +521,34 @@ static int worker_main(void *arg)
     while (!atomic_load_explicit(&d->stop, memory_order_relaxed)) {
         bool did_work = false;
         int nactive = atomic_load_explicit(&d->nactive, memory_order_acquire);
+        int nworkers = d->workers > 0 ? d->workers : 1;
         for (int ai = 0; ai < nactive; ai++) {
             int port = atomic_load_explicit(&d->active_ports[ai],
                                             memory_order_relaxed);
             int if_slot = atomic_load_explicit(&d->port_slot[port],
                                                memory_order_acquire);
             int nq = d->port_nq[port];
-            if (if_slot < 0 || nq <= 0 || worker >= nq)
+            if (if_slot < 0 || nq <= 0)
                 continue;
-            uint16_t n = rte_eth_rx_burst((uint16_t)port, (uint16_t)worker,
-                                          bufs, TR_RX_BURST);
-            if (!n)
-                continue;
-            did_work = true;
-            idle_loops = 0;
-            last_rx_tsc = rte_rdtsc();
-            win_pkts += n;
-            tr_engine_input_burst(d->engine, worker, if_slot, bufs, n);
-            tx_flush_all(d, worker);
+            /* Poll every queue that belongs to this worker.  A worker count
+             * below the port's queue count (tr_dpdk_start() caps it at the
+             * smallest queue count across the ports) must not leave the extra
+             * queues unread: the host steers flows to them (tap/virtio
+             * multiqueue hashing), so a flow that lands on an unread queue is
+             * silently lost.  One extra port with a single queue pair used to
+             * drop every flow hashed to queue 1 of the other ports. */
+            for (int q = worker; q < nq; q += nworkers) {
+                uint16_t n = rte_eth_rx_burst((uint16_t)port, (uint16_t)q,
+                                              bufs, TR_RX_BURST);
+                if (!n)
+                    continue;
+                did_work = true;
+                idle_loops = 0;
+                last_rx_tsc = rte_rdtsc();
+                win_pkts += n;
+                tr_engine_input_burst(d->engine, worker, if_slot, bufs, n);
+                tx_flush_all(d, worker);
+            }
         }
         if (!did_work) {
             /* Only count a gap while traffic is still flowing; a pause in the
@@ -715,6 +725,17 @@ int tr_dpdk_status_text(struct tr_dpdk *d, char **out)
                     (unsigned long long)st.imissed,
                     (unsigned long long)st.ierrors,
                     (unsigned long long)st.oerrors, d->port_nq[p], active);
+            /* Per-queue RX makes an unread queue obvious: it stays at 0 while
+             * its siblings count traffic. */
+            if (d->port_nq[p] > 1) {
+                fprintf(f, "  per-queue rx:");
+                for (int q = 0; q < d->port_nq[p] &&
+                                q < RTE_ETHDEV_QUEUE_STAT_CNTRS;
+                     q++)
+                    fprintf(f, " q%d %llu", q,
+                            (unsigned long long)st.q_ipackets[q]);
+                fprintf(f, "\n");
+            }
         }
     }
     /* One queue per worker: more queues than workers would never be polled,
