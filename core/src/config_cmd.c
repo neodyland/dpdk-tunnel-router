@@ -151,6 +151,28 @@ static int set_tunnel(struct tr_config *cfg, const struct tr_config_env *env,
             snprintf(iface->tunnel.local_if, sizeof(iface->tunnel.local_if),
                      "%s", argv[i]);
             i++;
+        } else if (strcmp(op, "vrf") == 0) {
+            if (i >= argc)
+                return errf(err, errlen, "vrf requires a name");
+            struct tr_vrf *v = tr_config_find_vrf(cfg, argv[i]);
+            if (!v)
+                return errf(err, errlen, "unknown VRF '%s'", argv[i]);
+            iface->vrf = (int)(v - cfg->vrfs);
+            i++;
+        } else if (strcmp(op, "underlay-vrf") == 0) {
+            if (i >= argc)
+                return errf(err, errlen, "underlay-vrf requires a name");
+            if (strcmp(argv[i], "global") == 0 ||
+                strcmp(argv[i], "main") == 0) {
+                iface->tunnel.underlay_vrf = -1;
+            } else {
+                struct tr_vrf *v = tr_config_find_vrf(cfg, argv[i]);
+                if (!v)
+                    return errf(err, errlen, "unknown VRF '%s'", argv[i]);
+                iface->tunnel.underlay_vrf = (int)(v - cfg->vrfs);
+            }
+            iface->tunnel.underlay_vrf_set = true;
+            i++;
         } else if (strcmp(op, "mtu") == 0) {
             if (i >= argc)
                 return errf(err, errlen, "mtu requires a value");
@@ -328,7 +350,15 @@ static int set_ethernet(struct tr_config *cfg, const struct tr_config_env *env,
 
     while (i < argc) {
         const char *op = argv[i++];
-        if (strcmp(op, "port") == 0) {
+        if (strcmp(op, "vrf") == 0) {
+            if (i >= argc)
+                return errf(err, errlen, "vrf requires a name");
+            struct tr_vrf *v = tr_config_find_vrf(cfg, argv[i]);
+            if (!v)
+                return errf(err, errlen, "unknown VRF '%s'", argv[i]);
+            target->vrf = (int)(v - cfg->vrfs);
+            i++;
+        } else if (strcmp(op, "port") == 0) {
             if (iface->kind != TR_IF_ETHERNET)
                 return errf(err, errlen,
                             "port is only valid on a parent ethernet "
@@ -434,7 +464,8 @@ static int set_bridge(struct tr_config *cfg, const struct tr_config_env *env,
 }
 
 static int add_route(struct tr_config *cfg, const struct tr_prefix *prefix,
-                     const struct tr_ip *via, char *err, size_t errlen)
+                     const struct tr_ip *via, int vrf, char *err,
+                     size_t errlen)
 {
     struct tr_route *route = NULL;
 
@@ -442,7 +473,8 @@ static int add_route(struct tr_config *cfg, const struct tr_prefix *prefix,
         return errf(err, errlen,
                     "route and next-hop address families differ");
     for (int i = 0; i < cfg->nroutes; i++) {
-        if (cfg->routes[i].prefix.addr.family == prefix->addr.family &&
+        if (cfg->routes[i].vrf == vrf &&
+            cfg->routes[i].prefix.addr.family == prefix->addr.family &&
             cfg->routes[i].prefix.plen == prefix->plen &&
             tr_ip_equal(&cfg->routes[i].prefix.addr, &prefix->addr)) {
             route = &cfg->routes[i];
@@ -457,6 +489,7 @@ static int add_route(struct tr_config *cfg, const struct tr_prefix *prefix,
         route->prefix = *prefix;
         route->route_id = cfg->next_route_id++;
         route->if_slot = -1;
+        route->vrf = vrf;
     }
     route->via = *via;
     route->has_via = true;
@@ -469,17 +502,27 @@ static int set_route(struct tr_config *cfg, int argc, char **argv, char *err,
 {
     struct tr_prefix prefix;
     struct tr_ip via;
+    int vrf = -1;
 
-    if (argc != 7 || strcmp(argv[3], "route") != 0)
+    if ((argc != 7 && argc != 9) || strcmp(argv[3], "route") != 0)
         return errf(err, errlen,
-                    "set protocols static route <prefix> via <address>");
+                    "set protocols static route <prefix> via <address> "
+                    "[vrf <name>]");
     if (strcmp(argv[5], "via") != 0 && strcmp(argv[5], "next-hop") != 0)
         return errf(err, errlen, "expected 'via <address>'");
     if (tr_prefix_parse(argv[4], &prefix))
         return errf(err, errlen, "invalid route prefix '%s'", argv[4]);
     if (tr_ip_parse(argv[6], &via))
         return errf(err, errlen, "invalid next hop '%s'", argv[6]);
-    return add_route(cfg, &prefix, &via, err, errlen);
+    if (argc == 9) {
+        if (strcmp(argv[7], "vrf") != 0)
+            return errf(err, errlen, "expected 'vrf <name>'");
+        struct tr_vrf *v = tr_config_find_vrf(cfg, argv[8]);
+        if (!v)
+            return errf(err, errlen, "unknown VRF '%s'", argv[8]);
+        vrf = (int)(v - cfg->vrfs);
+    }
+    return add_route(cfg, &prefix, &via, vrf, err, errlen);
 }
 
 static int apply_set(struct tr_config *cfg, const struct tr_config_env *env,
@@ -490,6 +533,11 @@ static int apply_set(struct tr_config *cfg, const struct tr_config_env *env,
     if (strcmp(argv[1], "interfaces") == 0) {
         if (argc < 3)
             return errf(err, errlen, "missing interface type");
+        if (strcmp(argv[2], "vrf") == 0) {
+            if (argc != 4 || !tr_config_name_valid(argv[3]))
+                return errf(err, errlen, "set interfaces vrf <name>");
+            return tr_config_ensure_vrf(cfg, argv[3], err, errlen) ? 0 : -1;
+        }
         if (strcmp(argv[2], "tunnel") == 0)
             return set_tunnel(cfg, env, argc, argv, err, errlen);
         if (strcmp(argv[2], "ethernet") == 0)

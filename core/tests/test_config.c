@@ -1,6 +1,7 @@
 #include "test_common.h"
 
 #include "help.h"
+#include "config_internal.h"
 
 #include <stdlib.h>
 
@@ -258,6 +259,51 @@ static int test_help(void)
     return 0;
 }
 
+
+static int test_vrf(void)
+{
+    struct tr_config cfg;
+    struct tr_config_env env;
+    char err[256];
+    char *text = NULL;
+
+    tr_config_init(&cfg);
+    env.n_ports = 2;
+    env.port_valid = NULL;
+    env.port_names = NULL;
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces vrf blue") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 198.51.100.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 remote 198.51.100.2") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 local-interface eth1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set protocols static route 10.99.0.0/16 via "
+                        "198.51.100.254 vrf red") == 0);
+    CHECK(tr_config_validate(&cfg, &env, err, sizeof(err)) == 0);
+    const struct tr_vrf *red = tr_config_find_vrf_const(&cfg, "red");
+    CHECK(red != NULL);
+    const struct tr_iface *eth1 = tr_config_find_const(&cfg, "eth1");
+    CHECK(eth1 != NULL && eth1->vrf == (int)(red - cfg.vrfs));
+    const struct tr_iface *tun0 = tr_config_find_const(&cfg, "tun0");
+    CHECK(tun0 != NULL && tun0->vrf == eth1->vrf);
+    CHECK(cfg.nroutes == 1 && cfg.routes[0].vrf == eth1->vrf);
+    CHECK(tr_config_serialize(&cfg, &text) == 0);
+    CHECK(strstr(text, "set interfaces vrf red") != NULL);
+    CHECK(strstr(text, "set interfaces tunnel tun0 vrf red") != NULL);
+    CHECK(strstr(text, "set protocols static route 10.99.0.0/16") != NULL);
+    free(text);
+    return 0;
+}
+
 int main(void)
 {
     if (tr_tunnel_drivers_init()) {
@@ -270,6 +316,7 @@ int main(void)
     rc |= test_delete();
     rc |= test_empty_show();
     rc |= test_auto_eth();
+    rc |= test_vrf();
     rc |= test_help();
     tr_tunnel_drivers_fini();
     if (rc == 0)

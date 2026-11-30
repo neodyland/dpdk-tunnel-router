@@ -1234,6 +1234,69 @@ static int test_vlan(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+static int test_vrf_routes(struct rte_mempool *mp, struct capture *cap)
+{
+    struct tr_config cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t m0[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t m1[6] = {0x02, 0, 0, 0, 0, 2};
+
+    setup_config(&cfg, &env);
+    env.n_ports = 2;
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces vrf blue") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address 10.0.0.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 20.0.0.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 vrf blue") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set protocols static route 203.0.113.0/24 via "
+                        "10.0.0.254 vrf red") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set protocols static route 203.0.113.0/24 via "
+                        "20.0.0.254 vrf blue") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 remote 203.0.113.1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces tunnel tun0 local-interface eth0") == 0);
+    CHECK(set_mac(&cfg, "eth0", m0) == 0);
+    CHECK(set_mac(&cfg, "eth1", m1) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 2,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+    char *out = NULL;
+    CHECK(tr_engine_show(e, 3, (char *[]){"route", "vrf", "red"}, &out) == 0);
+    CHECK(strstr(out, "10.0.0.0/24") != NULL);
+    CHECK(strstr(out, "10.0.0.254") != NULL);
+    CHECK(strstr(out, "20.0.0.254") == NULL);
+    free(out);
+    out = NULL;
+    CHECK(tr_engine_show(e, 3, (char *[]){"route", "vrf", "blue"}, &out) == 0);
+    CHECK(strstr(out, "20.0.0.254") != NULL);
+    CHECK(strstr(out, "10.0.0.254") == NULL);
+    free(out);
+    out = NULL;
+    CHECK(tr_engine_show(e, 1, (char *[]){"tunnels"}, &out) == 0);
+    CHECK(strstr(out, "underlay-vrf red") != NULL);
+    CHECK(strstr(out, "overlay-vrf") == NULL);
+    free(out);
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 static int test_neigh_preserved_on_add(struct rte_mempool *mp,
                                        struct capture *cap)
 {
@@ -2532,6 +2595,7 @@ int main(void)
     rc |= test_qinq(mp, &cap);
     rc |= test_local_many(mp, &cap);
     rc |= test_neigh_preserved_on_add(mp, &cap);
+    rc |= test_vrf_routes(mp, &cap);
     rc |= test_bridge(mp, &cap);
     rc |= test_autoconf(mp, &cap);
     rc |= test_ping(mp, &cap);

@@ -95,6 +95,11 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
 
     if (!cfg || !out)
         return -1;
+    for (int i = 0; i < TR_MAX_VRFS; i++) {
+        if (cfg->vrfs[i].present &&
+            sb_appendf(&sb, "set interfaces vrf %s\n", cfg->vrfs[i].name))
+            goto fail;
+    }
     for (int i = 0; i < TR_MAX_IFACES; i++) {
         const struct tr_iface *iface = &cfg->ifaces[i];
         if (!iface->present || iface->kind != TR_IF_ETHERNET)
@@ -103,6 +108,10 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
                        iface->name, iface->port_id) ||
             sb_appendf(&sb, "set interfaces ethernet %s mtu %u\n",
                        iface->name, iface->mtu))
+            goto fail;
+        if (iface->vrf >= 0 &&
+            sb_appendf(&sb, "set interfaces ethernet %s vrf %s\n",
+                       iface->name, cfg->vrfs[iface->vrf].name))
             goto fail;
         char pfx[TR_IFNAME_LEN + 16];
         snprintf(pfx, sizeof(pfx), "set interfaces ethernet %s", iface->name);
@@ -134,6 +143,10 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
                          "set interfaces ethernet %s vlan-id %d",
                          iface->name, vlan->vlan_id);
             }
+            if (vlan->vrf >= 0 &&
+                sb_appendf(&sb, "%s vrf %s\n", vpfx,
+                           cfg->vrfs[vlan->vrf].name))
+                goto fail;
             if (sb_addrs(&sb, vpfx, vlan))
                 goto fail;
         }
@@ -145,6 +158,23 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
         if (sb_appendf(&sb, "set interfaces tunnel %s encapsulation %s\n",
                        iface->name, iface->tunnel.driver))
             goto fail;
+        if (iface->vrf >= 0 &&
+            sb_appendf(&sb, "set interfaces tunnel %s vrf %s\n",
+                       iface->name, cfg->vrfs[iface->vrf].name))
+            goto fail;
+        if (iface->tunnel.underlay_vrf_set) {
+            if (iface->tunnel.underlay_vrf >= 0) {
+                if (sb_appendf(&sb,
+                               "set interfaces tunnel %s underlay-vrf %s\n",
+                               iface->name,
+                               cfg->vrfs[iface->tunnel.underlay_vrf].name))
+                    goto fail;
+            } else if (sb_appendf(&sb,
+                                  "set interfaces tunnel %s underlay-vrf "
+                                  "global\n", iface->name)) {
+                goto fail;
+            }
+        }
         if (iface->tunnel.remote.family) {
             tr_ip_ntop(&iface->tunnel.remote, a, sizeof(a));
             if (sb_appendf(&sb, "set interfaces tunnel %s remote %s\n",
@@ -197,8 +227,15 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
         if (tr_prefix_ntop(&r->prefix, a, sizeof(a)) ||
             tr_ip_ntop(&r->via, b, sizeof(b)))
             goto fail;
-        if (sb_appendf(&sb, "set protocols static route %s via %s\n", a, b))
+        if (r->vrf >= 0) {
+            if (sb_appendf(&sb,
+                           "set protocols static route %s via %s vrf %s\n",
+                           a, b, cfg->vrfs[r->vrf].name))
+                goto fail;
+        } else if (sb_appendf(&sb, "set protocols static route %s via %s\n",
+                              a, b)) {
             goto fail;
+        }
     }
     if (!sb.data && sb_reserve(&sb, 0))
         goto fail;
@@ -317,6 +354,9 @@ static int show_one_interface(struct sbuf *sb, const struct tr_config *cfg,
         return -1;
     if (sb_appendf(sb, "  ifindex %d\n", iface->slot))
         return -1;
+    if (iface->vrf >= 0 &&
+        sb_appendf(sb, "  vrf %s\n", cfg->vrfs[iface->vrf].name))
+        return -1;
     if (iface->kind == TR_IF_ETHERNET &&
         sb_appendf(sb, "  port %d\n", iface->port_id))
         return -1;
@@ -357,6 +397,13 @@ static int show_one_interface(struct sbuf *sb, const struct tr_config *cfg,
                                                  : "-",
                        iface->tunnel.tcp_mss))
             return -1;
+        if (iface->tunnel.underlay_vrf_set) {
+            const char *vn = iface->tunnel.underlay_vrf >= 0
+                                 ? cfg->vrfs[iface->tunnel.underlay_vrf].name
+                                 : "global";
+            if (sb_appendf(sb, "  underlay-vrf %s\n", vn))
+                return -1;
+        }
     }
     if (iface->kind == TR_IF_BRIDGE) {
         if (sb_appendf(sb, "  children:"))

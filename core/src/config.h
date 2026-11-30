@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define TR_MAX_IFACES 64
+#define TR_MAX_VRFS 16
 #define TR_MAX_ADDRS 8
 #define TR_MAX_ROUTES 512
 #define TR_MAX_CHILDREN 32
@@ -26,7 +27,14 @@ struct tr_tunnel_cfg {
     struct tr_ip remote;
     struct tr_ip local;
     char local_if[TR_IFNAME_LEN];
+    int underlay_vrf; /* -1 global, -2 unset (infer from local-interface) */
+    bool underlay_vrf_set;
     int tcp_mss; /* -1 = disabled, 0 = auto, > 0 = fixed MSS */
+};
+
+struct tr_vrf {
+    char name[TR_IFNAME_LEN];
+    bool present;
 };
 
 struct tr_iface {
@@ -51,6 +59,7 @@ struct tr_iface {
     int children[TR_MAX_CHILDREN];
     int nchildren;
     int bridge; /* member's bridge slot, -1 if none */
+    int vrf;    /* VRF index, -1 for the global table */
 };
 
 struct tr_route {
@@ -60,6 +69,7 @@ struct tr_route {
     bool connected;
     int if_slot;      /* connected route / resolved static egress */
     int route_id;
+    int vrf;          /* VRF index, -1 for the global table */
 };
 
 struct tr_config {
@@ -70,6 +80,7 @@ struct tr_config {
     int nifaces;
     struct tr_route routes[TR_MAX_ROUTES];
     int nroutes;
+    struct tr_vrf vrfs[TR_MAX_VRFS];
 };
 
 struct tr_config_env {
@@ -80,6 +91,12 @@ struct tr_config_env {
 
 void tr_config_init(struct tr_config *cfg);
 void tr_config_copy(struct tr_config *dst, const struct tr_config *src);
+
+struct tr_vrf *tr_config_find_vrf(struct tr_config *cfg, const char *name);
+const struct tr_vrf *tr_config_find_vrf_const(const struct tr_config *cfg,
+                                              const char *name);
+struct tr_vrf *tr_config_ensure_vrf(struct tr_config *cfg, const char *name,
+                                    char *err, size_t errlen);
 
 struct tr_iface *tr_config_find(struct tr_config *cfg, const char *name);
 const struct tr_iface *tr_config_find_const(const struct tr_config *cfg,

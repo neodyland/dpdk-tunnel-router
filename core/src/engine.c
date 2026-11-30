@@ -106,6 +106,8 @@ struct tr_tunnel_rt {
     struct tr_ip remote;
     uint32_t mtu;
     int tcp_mss;
+    int vrf;          /* overlay VRF */
+    int underlay_vrf; /* underlay lookup VRF */
 };
 
 struct tr_local_addr {
@@ -164,6 +166,7 @@ struct tr_runtime {
      * the hot path only needs the pointer. */
     struct tr_iface *iface_ptrs[TR_MAX_IFACES];
     struct tr_fib fib;
+    struct tr_fib vrf_fib[TR_MAX_VRFS];
     struct tr_tunnel_rt tunnel[TR_MAX_IFACES];
     struct tr_local_addr locals[TR_LOCAL_MAX];
     struct tr_local_map_entry local_map[TR_LOCAL_MAP_SIZE];
@@ -491,6 +494,8 @@ static void runtime_free(struct tr_runtime *rt)
     if (!rt)
         return;
     tr_fib_destroy(&rt->fib);
+    for (int i = 0; i < TR_MAX_VRFS; i++)
+        tr_fib_destroy(&rt->vrf_fib[i]);
     free(rt);
 }
 
@@ -621,6 +626,7 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
             t->mtu = iface->mtu;
             t->tcp_mss = iface->tunnel.tcp_mss;
             t->local_if_slot = -1;
+            t->vrf = iface->vrf;
             if (iface->tunnel.local_if[0]) {
                 const struct tr_iface *li =
                     tr_config_find_const(&rt->cfg,
@@ -628,6 +634,13 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
                 if (li)
                     t->local_if_slot = li->slot;
             }
+            if (iface->tunnel.underlay_vrf_set)
+                t->underlay_vrf = iface->tunnel.underlay_vrf;
+            else if (t->local_if_slot >= 0)
+                t->underlay_vrf =
+                    rt->cfg.ifaces[t->local_if_slot].vrf;
+            else
+                t->underlay_vrf = iface->vrf;
             t->ready = t->driver && t->remote.family &&
                        (t->local.family || t->local_if_slot >= 0);
             unsigned h = tr_ip_hash(&t->remote) & (TR_TUNNEL_HASH_SIZE - 1);
@@ -667,6 +680,8 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
         struct tr_dyn_addr *d = &e->dyn_addr[i];
         if (!dyn_addr_valid(d, now))
             continue;
+        if (d->if_slot >= 0 && rt->cfg.ifaces[d->if_slot].vrf >= 0)
+            continue;
         local_add(rt, &d->prefix.addr, d->if_slot, false, true);
         extras[nextras].prefix = d->prefix;
         extras[nextras].has_via = false;
@@ -677,6 +692,8 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
     for (int i = 0; i < TR_DYN_ROUTE_MAX; i++) {
         struct tr_dyn_route *d = &e->dyn_route[i];
         if (!dyn_route_valid(d, now))
+            continue;
+        if (d->if_slot >= 0 && rt->cfg.ifaces[d->if_slot].vrf >= 0)
             continue;
         extras[nextras].prefix = d->prefix;
         extras[nextras].via = d->via;
@@ -695,6 +712,57 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
             r->if_slot < TR_MAX_IFACES) {
             rt->if_default_via[r->if_slot] = r->via;
             rt->if_default_valid[r->if_slot] = true;
+        }
+    }
+    for (int v = 0; v < TR_MAX_VRFS; v++) {
+        if (!rt->cfg.vrfs[v].present)
+            continue;
+        struct tr_config vcfg = rt->cfg;
+        for (int i = 0; i < TR_MAX_IFACES; i++) {
+            if (!vcfg.ifaces[i].present)
+                continue;
+            if (vcfg.ifaces[i].vrf == v)
+                vcfg.ifaces[i].vrf = -1;
+            else
+                vcfg.ifaces[i].present = false;
+        }
+        int nr = 0;
+        for (int i = 0; i < vcfg.nroutes; i++) {
+            if (rt->cfg.routes[i].vrf == v) {
+                vcfg.routes[nr] = rt->cfg.routes[i];
+                vcfg.routes[nr].vrf = -1;
+                nr++;
+            }
+        }
+        vcfg.nroutes = nr;
+        struct tr_fib_extra vextras[TR_DYN_ADDR_MAX + TR_DYN_ROUTE_MAX];
+        int nv = 0;
+        for (int i = 0; i < TR_DYN_ADDR_MAX; i++) {
+            struct tr_dyn_addr *d = &e->dyn_addr[i];
+            if (!dyn_addr_valid(d, now) || d->if_slot < 0 ||
+                rt->cfg.ifaces[d->if_slot].vrf != v)
+                continue;
+            vextras[nv].prefix = d->prefix;
+            vextras[nv].has_via = false;
+            vextras[nv].if_slot = d->if_slot;
+            vextras[nv].route_id = -10000 - i;
+            nv++;
+        }
+        for (int i = 0; i < TR_DYN_ROUTE_MAX; i++) {
+            struct tr_dyn_route *d = &e->dyn_route[i];
+            if (!dyn_route_valid(d, now) || d->if_slot < 0 ||
+                rt->cfg.ifaces[d->if_slot].vrf != v)
+                continue;
+            vextras[nv].prefix = d->prefix;
+            vextras[nv].via = d->via;
+            vextras[nv].has_via = true;
+            vextras[nv].if_slot = d->if_slot;
+            vextras[nv].route_id = -20000 - i;
+            nv++;
+        }
+        if (tr_fib_build(&rt->vrf_fib[v], &vcfg, vextras, nv, err, errlen)) {
+            runtime_free(rt);
+            return -1;
         }
     }
     *out = rt;
@@ -1668,9 +1736,23 @@ static int if_slot_stats_valid(struct tr_engine *e, int worker, int if_slot);
 static int underlay_next_hop(struct tr_engine *e, int worker,
                              struct tr_runtime *rt, int if_slot,
                              const struct tr_ip *remote,
-                             struct tr_ip *next_hop)
+                             struct tr_ip *next_hop, int vrf)
 {
     struct tr_fib_result res;
+
+    if (vrf >= 0 && vrf < TR_MAX_VRFS) {
+        if (tr_fib_lookup(&rt->vrf_fib[vrf], remote, &res) == 0 &&
+            res.route->if_slot == if_slot) {
+            if (res.route->connected)
+                *next_hop = *remote;
+            else if (res.route->has_via)
+                *next_hop = res.route->via;
+            else
+                *next_hop = *remote;
+            return 0;
+        }
+        return -1;
+    }
 
     if (fib_lookup_cached(e, worker, rt, remote, &res) == 0 &&
         res.route->if_slot >= 0) {
@@ -1983,8 +2065,11 @@ static void tunnel_send(struct tr_engine *e, int worker,
         under_slot = t->local_if_slot;
     } else {
         struct tr_fib_result res;
-        if (fib_lookup_cached(e, worker, rt, &t->remote, &res) ||
-            res.route->if_slot < 0) {
+        int rc = (t->underlay_vrf >= 0)
+                     ? tr_fib_lookup(&rt->vrf_fib[t->underlay_vrf],
+                                     &t->remote, &res)
+                     : fib_lookup_cached(e, worker, rt, &t->remote, &res);
+        if (rc || res.route->if_slot < 0) {
             stats_drop_reason(e, worker, if_slot, TR_DROP_NO_ROUTE);
             rte_pktmbuf_free(m);
             return;
@@ -2057,7 +2142,8 @@ static void tunnel_send(struct tr_engine *e, int worker,
     m->data_len = frame.len;
     under_mtu = under->mtu;
     len = mlen(m);
-    if (underlay_next_hop(e, worker, rt, under_slot, &t->remote, &next_hop)) {
+    if (underlay_next_hop(e, worker, rt, under_slot, &t->remote, &next_hop,
+                               t->underlay_vrf)) {
         stats_drop_reason(e, worker, if_slot, TR_DROP_NO_ROUTE);
         rte_pktmbuf_free(m);
         return;
@@ -3996,6 +4082,43 @@ static int show_route_table(struct tr_engine *e, char **out)
     return 0;
 }
 
+static int show_vrf_table(struct tr_engine *e, const char *name, char **out)
+{
+    int v = -1;
+    for (int i = 0; i < TR_MAX_VRFS; i++) {
+        if (e->rt->cfg.vrfs[i].present &&
+            strcmp(e->rt->cfg.vrfs[i].name, name) == 0) {
+            v = i;
+            break;
+        }
+    }
+    if (v < 0)
+        return -1;
+    char *buf = NULL;
+    size_t n = 0;
+    FILE *f = open_memstream(&buf, &n);
+    if (!f)
+        return -1;
+    pthread_rwlock_rdlock(&e->rt_lock);
+    for (int i = 0; i < e->rt->vrf_fib[v].nroutes; i++) {
+        const struct tr_fib_route *r = &e->rt->vrf_fib[v].routes[i];
+        char pfx[96], via[96];
+        tr_prefix_ntop(&r->prefix, pfx, sizeof(pfx));
+        if (r->has_via)
+            tr_ip_ntop(&r->via, via, sizeof(via));
+        else
+            snprintf(via, sizeof(via), "-");
+        const struct tr_iface *iface = rt_iface(e->rt, r->if_slot);
+        fprintf(f, "%-42s via %-42s %s%s\n", pfx, via,
+                iface ? iface->name : "-",
+                r->connected ? " connected" : "");
+    }
+    pthread_rwlock_unlock(&e->rt_lock);
+    fclose(f);
+    *out = buf;
+    return 0;
+}
+
 int tr_engine_show(struct tr_engine *e, int argc, char **argv, char **out)
 {
     if (!e || !argc || !argv || !out)
@@ -4003,6 +4126,8 @@ int tr_engine_show(struct tr_engine *e, int argc, char **argv, char **out)
     if (strcmp(argv[0], "statistics") == 0)
         return tr_engine_stats_text(e, out);
     if (strcmp(argv[0], "route") == 0) {
+        if (argc >= 3 && strcmp(argv[1], "vrf") == 0)
+            return show_vrf_table(e, argv[2], out);
         if (argc < 2 || strcmp(argv[1], "all") == 0)
             return show_route_table(e, out);
         struct tr_ip dst;
@@ -4069,8 +4194,33 @@ int tr_engine_show(struct tr_engine *e, int argc, char **argv, char **out)
         *out = buf;
         return 0;
     }
-    if (strcmp(argv[0], "routes") == 0)
+    if (strcmp(argv[0], "routes") == 0) {
+        if (argc >= 3 && strcmp(argv[1], "vrf") == 0)
+            return show_vrf_table(e, argv[2], out);
         return show_route_table(e, out);
+    }
+    if (strcmp(argv[0], "vrf") == 0) {
+        char *buf = NULL;
+        size_t n = 0;
+        FILE *f = open_memstream(&buf, &n);
+        if (!f)
+            return -1;
+        pthread_rwlock_rdlock(&e->rt_lock);
+        for (int i = 0; i < TR_MAX_VRFS; i++) {
+            if (!e->rt->cfg.vrfs[i].present)
+                continue;
+            fprintf(f, "%s\n", e->rt->cfg.vrfs[i].name);
+            for (int j = 0; j < TR_MAX_IFACES; j++) {
+                const struct tr_iface *ifc = rt_iface(e->rt, j);
+                if (ifc && ifc->vrf == i)
+                    fprintf(f, "  %s\n", ifc->name);
+            }
+        }
+        pthread_rwlock_unlock(&e->rt_lock);
+        fclose(f);
+        *out = buf;
+        return 0;
+    }
     if (strcmp(argv[0], "neighbors") == 0) {
         char *n4 = NULL, *n6 = NULL, *mac = NULL, *buf = NULL;
         size_t n = 0;
@@ -4138,10 +4288,19 @@ int tr_engine_show(struct tr_engine *e, int argc, char **argv, char **out)
                         ? e->rt->cfg.ifaces[t->local_if_slot].name
                         : "fib",
                     iface->mtu, iface->tunnel.tcp_mss);
+            if (iface->vrf >= 0)
+                fprintf(f, "  overlay-vrf %s\n",
+                        e->rt->cfg.vrfs[iface->vrf].name);
+            if (t->underlay_vrf >= 0)
+                fprintf(f, "  underlay-vrf %s\n",
+                        e->rt->cfg.vrfs[t->underlay_vrf].name);
+            else
+                fprintf(f, "  underlay-vrf global\n");
             if (t->local_if_slot >= 0 && t->remote.family) {
                 struct tr_ip nh;
                 if (underlay_next_hop(e, e->workers, e->rt,
-                                      t->local_if_slot, &t->remote, &nh) == 0) {
+                                      t->local_if_slot, &t->remote, &nh,
+                                      t->underlay_vrf) == 0) {
                     char nhbuf[96];
                     tr_ip_ntop(&nh, nhbuf, sizeof(nhbuf));
                     fprintf(f, "  underlay-route: %s via %s\n",

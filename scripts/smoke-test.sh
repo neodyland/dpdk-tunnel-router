@@ -92,6 +92,8 @@ ctl set interfaces ethernet eth0 vlan-id 20 >/dev/null
 ctl set interfaces bridge br0 children eth0.20 >/dev/null
 ctl set interfaces bridge br0 mtu 1400 >/dev/null
 ctl set protocols static route 0.0.0.0/0 via 192.0.2.254 >/dev/null
+ctl set interfaces vrf red >/dev/null
+ctl set protocols static route 198.18.0.0/15 via 192.0.2.1 vrf red >/dev/null
 
 show=$(ctl show interfaces)
 expect_contains "$show" "192.0.2.1/24" "host address"
@@ -107,6 +109,9 @@ expect_contains "$routes" "0.0.0.0/0" "default route"
 all_routes=$(ctl show route)
 expect_contains "$all_routes" "192.0.2.0/24" "show route all connected"
 expect_contains "$all_routes" "0.0.0.0/0" "show route all default"
+vrf_routes=$(ctl show route vrf red)
+expect_contains "$vrf_routes" "198.18.0.0/15" "VRF route"
+expect_contains "$(ctl show vrf)" "red" "VRF list"
 route_lookup=$(ctl show route 8.8.8.8)
 expect_contains "$route_lookup" "Matched prefix: 0.0.0.0/0" "show route default"
 expect_contains "$route_lookup" "Next-hop: 192.0.2.254" "show route next-hop"

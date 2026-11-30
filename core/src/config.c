@@ -17,6 +17,9 @@ void tr_config_iface_clear(struct tr_iface *iface)
     iface->vlan_outer = -1;
     iface->parent = -1;
     iface->bridge = -1;
+    iface->vrf = -1;
+    iface->tunnel.underlay_vrf = -2;
+    iface->tunnel.underlay_vrf_set = false;
     iface->tunnel.tcp_mss = -1;
 }
 
@@ -51,6 +54,43 @@ bool tr_config_name_valid(const char *name)
             return false;
     }
     return true;
+}
+
+struct tr_vrf *tr_config_find_vrf(struct tr_config *cfg, const char *name)
+{
+    for (int i = 0; i < TR_MAX_VRFS; i++) {
+        if (cfg->vrfs[i].present && strcmp(cfg->vrfs[i].name, name) == 0)
+            return &cfg->vrfs[i];
+    }
+    return NULL;
+}
+
+const struct tr_vrf *tr_config_find_vrf_const(const struct tr_config *cfg,
+                                              const char *name)
+{
+    for (int i = 0; i < TR_MAX_VRFS; i++) {
+        if (cfg->vrfs[i].present && strcmp(cfg->vrfs[i].name, name) == 0)
+            return &cfg->vrfs[i];
+    }
+    return NULL;
+}
+
+struct tr_vrf *tr_config_ensure_vrf(struct tr_config *cfg, const char *name,
+                                    char *err, size_t errlen)
+{
+    struct tr_vrf *v = tr_config_find_vrf(cfg, name);
+    if (v)
+        return v;
+    for (int i = 0; i < TR_MAX_VRFS; i++) {
+        if (!cfg->vrfs[i].present) {
+            cfg->vrfs[i].present = true;
+            snprintf(cfg->vrfs[i].name, sizeof(cfg->vrfs[i].name), "%s",
+                     name);
+            return &cfg->vrfs[i];
+        }
+    }
+    snprintf(err, errlen, "too many VRFs");
+    return NULL;
 }
 
 struct tr_iface *tr_config_find(struct tr_config *cfg, const char *name)
@@ -253,6 +293,7 @@ struct tr_iface *tr_config_ensure_vlan(struct tr_config *cfg,
     vlan->parent = parent->slot;
     vlan->vlan_id = vlan_id;
     vlan->vlan_outer = -1;
+    vlan->vrf = parent->vrf;
     vlan->mtu = parent->mtu;
     return vlan;
 }
@@ -292,6 +333,7 @@ struct tr_iface *tr_config_ensure_qinq(struct tr_config *cfg,
     vlan->parent = parent->slot;
     vlan->vlan_outer = outer;
     vlan->vlan_id = inner;
+    vlan->vrf = parent->vrf;
     vlan->mtu = parent->mtu;
     return vlan;
 }
@@ -476,6 +518,19 @@ int tr_config_validate(const struct tr_config *cfg,
                      iface->name);
             return -1;
         }
+        if (iface->vrf >= TR_MAX_VRFS ||
+            (iface->vrf >= 0 && !cfg->vrfs[iface->vrf].present)) {
+            snprintf(err, errlen, "%s: unknown VRF", iface->name);
+            return -1;
+        }
+        if (iface->kind == TR_IF_TUNNEL &&
+            iface->tunnel.underlay_vrf_set &&
+            (iface->tunnel.underlay_vrf >= TR_MAX_VRFS ||
+             (iface->tunnel.underlay_vrf >= 0 &&
+              !cfg->vrfs[iface->tunnel.underlay_vrf].present))) {
+            snprintf(err, errlen, "%s: unknown underlay VRF", iface->name);
+            return -1;
+        }
         if (iface->mtu < 68 || iface->mtu > 9000) {
             snprintf(err, errlen, "%s: MTU must be 68..9000", iface->name);
             return -1;
@@ -549,6 +604,14 @@ int tr_config_validate(const struct tr_config *cfg,
                              "%s: local-interface '%s' must be ethernet or "
                              "VLAN",
                              iface->name, iface->tunnel.local_if);
+                    return -1;
+                }
+                if (iface->tunnel.underlay_vrf_set &&
+                    iface->tunnel.underlay_vrf >= 0 &&
+                    li->vrf != iface->tunnel.underlay_vrf) {
+                    snprintf(err, errlen,
+                             "%s: local-interface is not in underlay-vrf",
+                             iface->name);
                     return -1;
                 }
             }
@@ -626,6 +689,12 @@ int tr_config_validate(const struct tr_config *cfg,
     }
 
     for (int i = 0; i < cfg->nroutes; i++) {
+        if (cfg->routes[i].vrf >= TR_MAX_VRFS ||
+            (cfg->routes[i].vrf >= 0 &&
+             !cfg->vrfs[cfg->routes[i].vrf].present)) {
+            snprintf(err, errlen, "route refers to an unknown VRF");
+            return -1;
+        }
         const struct tr_route *r = &cfg->routes[i];
         if (!r->has_via) {
             snprintf(err, errlen, "static route has no next hop");

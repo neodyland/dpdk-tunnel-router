@@ -181,16 +181,19 @@ fn main() {
     });
 
     assert_eq!(v4.family(), Family::V4);
-    println!("etherip driver, {} byte frame, best of {} rounds", FRAME_LEN,
-             ROUNDS);
+    println!(
+        "etherip driver, {} byte frame, best of {} rounds",
+        FRAME_LEN, ROUNDS
+    );
     println!("  encapsulate v4  {encap4:8.2} cyc/pkt");
     println!("  encapsulate v6  {encap6:8.2} cyc/pkt");
     println!("  decapsulate v4  {decap4:8.2} cyc/pkt");
     println!("  decapsulate v6  {decap6:8.2} cyc/pkt");
 
     /* 20 byte IPv4 header checksum candidates. */
-    let hdr = [0x45u8, 0, 0, 54, 0x12, 0x34, 0, 0, 64, 17, 0, 0, 192, 0, 2,
-               1, 198, 51, 100, 2];
+    let hdr = [
+        0x45u8, 0, 0, 54, 0x12, 0x34, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 2,
+    ];
     let a = bench(|| {
         black_box(csum_pairs(black_box(&hdr)));
     });

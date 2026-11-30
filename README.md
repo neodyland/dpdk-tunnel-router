@@ -592,6 +592,61 @@ C の組み込みドライバーは `struct tr_tnl_driver` の vtable、Rust は
 [rust/tunnel-driver/examples/gre.rs](rust/tunnel-driver/examples/gre.rs)
 を参照してください。
 
+### 6.1 VRF / アンダーレイ分離
+
+アンダーレイ用の VRF を作成し、Ethernet/VLAN を割り当てます。
+トンネルの外側経路は `local-interface` の VRF で解決し、内側（オーバーレイ）は
+指定しなければ main（global）のままです。
+
+```text
+set interfaces vrf NGN
+
+# eth1 はアンダーレイ専用 VRF
+set interfaces ethernet eth1 vrf NGN
+
+# トンネルは local-interface だけ指定。アンダーレイは NGN、
+# オーバーレイは main（global）になる
+set interfaces tunnel tun0 local-interface eth1
+set interfaces tunnel tun0 remote 2001:db8:100::2
+
+# NGN 側の経路
+set protocols static route 0.0.0.0/0 via 192.0.2.1 vrf NGN
+```
+
+トンネルを明示的に別 VRF に置く場合:
+
+```text
+set interfaces tunnel tun0 underlay-vrf NGN   # 外側
+set interfaces tunnel tun0 vrf BLUE           # 内側（オーバーレイ）
+```
+
+`underlay-vrf` を省略した場合は `local-interface` の VRF を継承します。
+`vrf` を省略したトンネルのオーバーレイは main（global）です。
+
+確認:
+
+```text
+router> show vrf
+router> show route vrf NGN
+router> show tunnels
+```
+
+`show tunnels` には次のように出ます。
+
+```text
+tun0 ... underlay eth1
+  underlay-vrf NGN
+  underlay-route: eth1 via fe80::1
+```
+
+- VRF の FIB は、その VRF に属するインタフェースの connected route と、
+  `vrf <name>` 付きの static route から構築されます。
+- `local-interface` とトンネルの `vrf` は同じである必要はありません。
+  外側は local-interface の VRF、内側はトンネルの `vrf` です。
+- VRF のインタフェースは global FIB から除外されます。通常の L3 転送も
+  VRF 単位にしたい場合は、VRF ingress の拡張が必要です。今回の実装は
+  トンネルアンダーレイの分離を目的としています。
+
 ## 7. ARP / NDP / IPv6 autoconf
 
 - Ethernet / VLAN / Tunnel の各 L3 インタフェースに MAC を割り当てます。

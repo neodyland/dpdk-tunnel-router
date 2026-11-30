@@ -201,7 +201,7 @@ int tr_fib_build(struct tr_fib *fib, const struct tr_config *cfg,
         const struct tr_iface *iface = &cfg->ifaces[i];
         if (!iface->present || iface->kind == TR_IF_BRIDGE)
             continue;
-        if (iface->bridge >= 0)
+        if (iface->bridge >= 0 || iface->vrf >= 0)
             continue;
         for (int a = 0; a < iface->naddrs; a++) {
             if (add_internal(fib, &iface->addrs[a], NULL, true, i,
@@ -221,8 +221,11 @@ int tr_fib_build(struct tr_fib *fib, const struct tr_config *cfg,
         }
     }
 
-    for (int i = 0; i < cfg->nroutes; i++)
+    for (int i = 0; i < cfg->nroutes; i++) {
+        if (cfg->routes[i].vrf >= 0)
+            continue;
         statics[nstatics++] = cfg->routes[i];
+    }
 
     /* Insert every static route first with its configured next hop.  A
      * second pass then resolves each next hop against the complete table,

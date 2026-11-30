@@ -187,10 +187,12 @@ static void general_help(FILE *f, bool config_mode)
 static void set_overview(FILE *f, const struct tr_config *cfg)
 {
     fprintf(f, "set commands:\n\n");
-    fprintf(f, "  set interfaces ethernet <name> [port <id>] [mtu <mtu>]\n");
+    fprintf(f, "  set interfaces vrf <name>\n");
+    fprintf(f, "  set interfaces ethernet <name> [port <id>] [vrf <name>]\n");
+    fprintf(f, "      [mtu <mtu>]\n");
     fprintf(f, "      [address <prefix>|address ipv6 autoconf]\n");
     fprintf(f, "      [vlan-id <1..4094> [address <prefix>|mtu <mtu>]]\n");
-    fprintf(f, "  set interfaces tunnel <name> remote <IPv4|IPv6>\n");
+    fprintf(f, "  set interfaces tunnel <name> [vrf <overlay-vrf>] [underlay-vrf <name>] remote <IPv4|IPv6>\n");
     fprintf(f, "  set interfaces tunnel <name> local-address <IPv4|IPv6>\n");
     fprintf(f, "  set interfaces tunnel <name> local-interface <IF name>\n");
     fprintf(f, "  set interfaces tunnel <name> mtu <68..9000>\n");
@@ -200,7 +202,7 @@ static void set_overview(FILE *f, const struct tr_config *cfg)
     fprintf(f, "  set interfaces bridge <name> children <IF name>\n");
     fprintf(f, "  set interfaces bridge <name> mtu <68..9000>\n");
     fprintf(f, "  set protocols static route <prefix> via <same-family "
-               "next-hop>\n\n");
+               "next-hop> [vrf <name>]\n\n");
     fprintf(f, "Context help examples:\n");
     fprintf(f, "  set interfaces ?\n");
     fprintf(f, "  set interfaces ethernet eth1 ?\n");
@@ -547,6 +549,9 @@ static void tunnel_overview(FILE *f, const struct tr_config *cfg)
         fprintf(f, "  (none)\n");
     fprintf(f,
             "\nSyntax:\n"
+            "  set interfaces vrf <name>\n"
+            "  set interfaces ethernet <name> vrf <name>\n"
+            "  set interfaces tunnel <name> vrf <name>\n"
             "  set interfaces tunnel <name> remote <IPv4|IPv6>\n"
             "  set interfaces tunnel <name> local-address <IPv4|IPv6>\n"
             "  set interfaces tunnel <name> local-interface <IF name>\n"
@@ -761,8 +766,11 @@ static void show_help(FILE *f)
             "  show running-config        running configuration\n"
             "  show interfaces [name]     logical interfaces, addresses, MAC,\n"
             "                             VLAN children, runtime IPv6\n"
-            "  show routes                FIB (connected/static/SLAAC)\n"
-            "  show route [IPv4|IPv6|all] all routes, or the best match\n"
+            "  show routes                global FIB (connected/static/SLAAC)\n"
+            "  show route [IPv4|IPv6|all] global best match / all routes\n"
+            "  show route vrf <name>      VRF FIB\n"
+            "  show routes vrf <name>     VRF FIB (alias)\n"
+            "  show vrf                   VRFs and assigned interfaces\n"
             "  show neighbors             ARP/NDP entries and the L2 MAC table\n"
             "  show bridge                learned MAC table\n"
             "  show statistics            per-interface counters\n"
