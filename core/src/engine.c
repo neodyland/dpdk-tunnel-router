@@ -2442,8 +2442,10 @@ static void handle_icmp6(struct tr_engine *e, int worker,
         uint8_t smac[6];
         target.family = TR_AF_INET6;
         memcpy(&target.u.v6, icmp + 8, 16);
-        if (!is_local_if(rt, if_slot, &target))
-            goto drop;
+        /* Learn the soliciting neighbor even when the target is another
+         * host.  A gateway may only be observed through NS for hosts behind
+         * this router, and without this the gateway MAC can stay unresolved
+         * (which breaks tunnel underlay next-hops after a config apply). */
         sll = ndp_find_option(icmp, icmp_len, 24, 1, NULL);
         if (sll && sll[1] == 1) {
             memcpy(smac, sll + 2, 6);
@@ -2451,6 +2453,8 @@ static void handle_icmp6(struct tr_engine *e, int worker,
                 flush_pending_family(e, worker, rt, if_slot, &src, smac,
                                      TR_AF_INET6);
         }
+        if (!is_local_if(rt, if_slot, &target))
+            goto drop;
         uint8_t dmac[6];
         if (tr_ip_is_unspecified(&src)) {
             static const uint8_t all_nodes[6] = {0x33, 0x33, 0x00,

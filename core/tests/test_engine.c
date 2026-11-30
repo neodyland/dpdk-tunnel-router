@@ -698,6 +698,25 @@ static int test_ndp(struct rte_mempool *mp, struct capture *cap)
     CHECK(p[14 + 40] == 136);
     CHECK(memcmp(p + 14 + 40 + 8, &me, 16) == 0);
     CHECK(memcmp(p + 14 + 40 + 26, eth0_mac, 6) == 0);
+
+    /* NS for another host must still teach us the soliciting neighbor. */
+    struct in6_addr peer2, other;
+    inet_pton(AF_INET6, "fe80::3", &peer2);
+    inet_pton(AF_INET6, "2001:db8:1::99", &other);
+    tr_ip6_solicited_node(&other, &sn);
+    uint8_t other_mac[6] = {0x02, 0, 0, 0, 0, 0xdd};
+    sn_mac[3] = other.s6_addr[13];
+    sn_mac[4] = other.s6_addr[14];
+    sn_mac[5] = other.s6_addr[15];
+    struct rte_mbuf *ns2 = NULL;
+    CHECK(build_ndp_ns(mp, sn_mac, peer_mac, &peer2, &sn, &other, other_mac,
+                       &ns2) == 0);
+    CHECK(tr_engine_input(e, 0, eth0, ns2) == 0);
+    char *neigh = NULL;
+    CHECK(tr_engine_show(e, 1, (char *[]){"neighbors"}, &neigh) == 0);
+    CHECK(strstr(neigh, "fe80::3") != NULL);
+    CHECK(strstr(neigh, "reachable") != NULL);
+    free(neigh);
     capture_reset(cap);
     tr_engine_destroy(e);
     return 0;

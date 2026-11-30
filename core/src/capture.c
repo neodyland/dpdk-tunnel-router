@@ -185,6 +185,21 @@ int tr_capture_create(struct tr_capture **out, char *err, size_t errlen)
     return 0;
 }
 
+static void strip_filter_quotes(char *s)
+{
+    size_t n = strlen(s);
+    size_t b = 0, e = n;
+
+    while (b < e && (s[b] == '"' || s[b] == '\''))
+        b++;
+    while (e > b && (s[e - 1] == '"' || s[e - 1] == '\''))
+        e--;
+    if (b || e != n) {
+        memmove(s, s + b, e - b);
+        s[e - b] = '\0';
+    }
+}
+
 static int filter_parse(const char *expr, struct tr_cap_filter *f, char *err,
                         size_t errlen)
 {
@@ -198,6 +213,9 @@ static int filter_parse(const char *expr, struct tr_cap_filter *f, char *err,
     snprintf(buf, sizeof(buf), "%s", expr);
     argc = tr_split(buf, argv, (int)TR_ARRAY_SIZE(argv));
     for (int i = 0; i < argc; i++) {
+        strip_filter_quotes(argv[i]);
+        if (!argv[i][0])
+            continue;
         const char *t = argv[i];
         if (strcmp(t, "and") == 0)
             continue;
@@ -664,7 +682,7 @@ static void capture_tap_impl(struct tr_capture *cap, int if_slot,
         atomic_fetch_sub_explicit(&cap->inflight, 1, memory_order_release);
         return;
     }
-    void *p;
+    void *p = NULL;
     if (rte_ring_dequeue(cap->free_ring, &p) != 0) {
         atomic_fetch_add_explicit(&cap->drops, 1, memory_order_relaxed);
         atomic_fetch_sub_explicit(&cap->inflight, 1, memory_order_release);
