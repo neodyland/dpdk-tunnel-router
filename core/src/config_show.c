@@ -113,7 +113,8 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
             sb_appendf(&sb, "set interfaces ethernet %s vrf %s\n",
                        iface->name, cfg->vrfs[iface->vrf].name))
             goto fail;
-        char pfx[TR_IFNAME_LEN + 16];
+        /* "set interfaces ethernet " + a maximum-length interface name. */
+        char pfx[TR_IFNAME_LEN + 32];
         snprintf(pfx, sizeof(pfx), "set interfaces ethernet %s", iface->name);
         if (sb_addrs(&sb, pfx, iface))
             goto fail;
@@ -122,7 +123,7 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
             if (!vlan->present || vlan->kind != TR_IF_VLAN ||
                 vlan->parent != iface->slot)
                 continue;
-            char vpfx[TR_IFNAME_LEN + 48];
+            char vpfx[TR_IFNAME_LEN + 64];
             if (vlan->vlan_outer >= 0) {
                 if (sb_appendf(&sb,
                                "set interfaces ethernet %s vlan-s %d "
@@ -198,7 +199,8 @@ int tr_config_serialize(const struct tr_config *cfg, char **out)
             sb_appendf(&sb, "set interfaces tunnel %s tcp-mss %s\n",
                        iface->name, mss_string(iface, mss, sizeof(mss))))
             goto fail;
-        char pfx[TR_IFNAME_LEN + 16];
+        /* "set interfaces tunnel " + a maximum-length interface name. */
+        char pfx[TR_IFNAME_LEN + 32];
         snprintf(pfx, sizeof(pfx), "set interfaces tunnel %s", iface->name);
         if (sb_addrs(&sb, pfx, iface))
             goto fail;

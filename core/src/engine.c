@@ -229,6 +229,9 @@ struct tr_engine {
     struct tr_neigh_table neigh6;
     struct tr_bridge_db bridges;
     struct tr_reasm reasm[TR_MAX_WORKERS];
+    /* Guards a worker's reassembly table against the control thread's expiry
+     * pass (see tr_engine_housekeeping()). */
+    pthread_spinlock_t reasm_lock[TR_MAX_WORKERS];
 
     struct tr_if_stats stats[TR_MAX_IFACES][TR_MAX_WORKERS];
     uint64_t tx_pending_pkts[TR_MAX_WORKERS][TR_MAX_IFACES];
@@ -680,9 +683,16 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
         struct tr_dyn_addr *d = &e->dyn_addr[i];
         if (!dyn_addr_valid(d, now))
             continue;
+        /* A SLAAC address is local to its interface whichever VRF the
+         * interface belongs to: NDP has to be answered for it and it must be
+         * selectable as a source address.  Only the connected route goes to
+         * the per-VRF FIB, which is built separately below.  Skipping
+         * local_add() here left VRF interfaces without a global address, so
+         * the underlay gateway's NS went unanswered and inbound tunnel
+         * traffic stopped once its neighbour cache expired. */
+        local_add(rt, &d->prefix.addr, d->if_slot, false, true);
         if (d->if_slot >= 0 && rt->cfg.ifaces[d->if_slot].vrf >= 0)
             continue;
-        local_add(rt, &d->prefix.addr, d->if_slot, false, true);
         extras[nextras].prefix = d->prefix;
         extras[nextras].has_via = false;
         extras[nextras].if_slot = d->if_slot;
@@ -772,14 +782,20 @@ static int runtime_build(struct tr_engine *e, const struct tr_config *cfg,
 static void runtime_read_enter(struct tr_engine *e, int worker)
 {
     for (;;) {
-        while (atomic_load_explicit(&e->rt_updating, memory_order_acquire))
+        while (atomic_load_explicit(&e->rt_updating, memory_order_seq_cst))
             rte_pause();
         atomic_store_explicit(&e->rt_reader[worker], true,
-                              memory_order_release);
-        if (!atomic_load_explicit(&e->rt_updating, memory_order_acquire))
+                              memory_order_seq_cst);
+        /* seq_cst is required, not just acquire/release: this is a Dekker
+         * style handshake and both sides must agree on the order of their
+         * store and their load.  With release/acquire the writer could still
+         * see rt_reader[w] == false while the reader saw rt_updating == false,
+         * letting tr_engine_apply() free the runtime the reader is about to
+         * use. */
+        if (!atomic_load_explicit(&e->rt_updating, memory_order_seq_cst))
             return;
         atomic_store_explicit(&e->rt_reader[worker], false,
-                              memory_order_release);
+                              memory_order_seq_cst);
     }
 }
 
@@ -791,9 +807,9 @@ static void runtime_read_exit(struct tr_engine *e, int worker)
 
 static void runtime_pause(struct tr_engine *e)
 {
-    atomic_store_explicit(&e->rt_updating, true, memory_order_release);
+    atomic_store_explicit(&e->rt_updating, true, memory_order_seq_cst);
     for (int w = 0; w < e->workers; w++) {
-        while (atomic_load_explicit(&e->rt_reader[w], memory_order_acquire))
+        while (atomic_load_explicit(&e->rt_reader[w], memory_order_seq_cst))
             rte_pause();
     }
 }
@@ -835,8 +851,10 @@ struct tr_engine *tr_engine_create(const struct tr_engine_params *params,
     tr_neigh_init(&e->neigh4, free_mbuf_cb);
     tr_neigh_init(&e->neigh6, free_mbuf_cb);
     tr_bridge_db_init(&e->bridges);
-    for (int i = 0; i < TR_MAX_WORKERS; i++)
+    for (int i = 0; i < TR_MAX_WORKERS; i++) {
         tr_reasm_init(&e->reasm[i]);
+        pthread_spin_init(&e->reasm_lock[i], PTHREAD_PROCESS_PRIVATE);
+    }
     if (tr_capture_create(&e->capture, err, errlen)) {
         tr_engine_destroy(e);
         return NULL;
@@ -863,8 +881,10 @@ void tr_engine_destroy(struct tr_engine *e)
     tr_neigh_fini(&e->neigh4);
     tr_neigh_fini(&e->neigh6);
     tr_bridge_db_fini(&e->bridges);
-    for (int i = 0; i < TR_MAX_WORKERS; i++)
+    for (int i = 0; i < TR_MAX_WORKERS; i++) {
         tr_reasm_fini(&e->reasm[i]);
+        pthread_spin_destroy(&e->reasm_lock[i]);
+    }
     pthread_mutex_destroy(&e->trace.lock);
     pthread_mutex_destroy(&e->ping.lock);
     pthread_mutex_destroy(&e->ra_lock);
@@ -1482,6 +1502,7 @@ static void send_ndp_na(struct tr_engine *e, int worker,
     uint16_t csum = tr_checksum16_finish(sum);
     icmp[2] = (uint8_t)(csum >> 8);
     icmp[3] = (uint8_t)csum;
+    stats_inc_ndp(e, worker, if_slot);
     egress_frame(e, worker, rt, if_slot, m);
 }
 
@@ -2552,7 +2573,10 @@ static void handle_icmp6(struct tr_engine *e, int worker,
         send_ndp_na(e, worker, rt, if_slot, &target, dmac,
                     tr_ip_is_unspecified(&src) ? NULL : &src,
                     !tr_ip_is_unspecified(&src));
-        goto drop;
+        /* Handled successfully: free the solicitation without counting it as
+         * a malformed-packet drop. */
+        rte_pktmbuf_free(m);
+        return;
     }
     if (icmp_type == ICMPV6_NEIGH_ADVERT && plen >= 24) {
         struct tr_ip target;
@@ -2680,7 +2704,7 @@ drop:
  * Fraction of traffic that reaches this path: MTU mismatch only. */
 static __attribute__((noinline)) void forward4_fragment(
     struct tr_engine *e, int worker, struct tr_runtime *rt, int in_slot,
-    const struct tr_iface *egress, struct rte_mbuf *m, const uint8_t *ip,
+    const struct tr_iface *egress, struct rte_mbuf *m, uint8_t *ip,
     uint32_t ip_len, const struct tr_ip *next_hop)
 {
     /* Fragments are built directly in mbufs (no heap allocation, one copy).
@@ -2689,6 +2713,11 @@ static __attribute__((noinline)) void forward4_fragment(
     uint32_t frag_id = (worker >= 0 && worker < e->workers)
                            ? ++e->frag_id[worker]
                            : (uint32_t)++e->ping_id;
+
+    /* RFC 791: a router decrements the TTL in every fragment it emits.
+     * frag_hdr4() copies this header and recomputes the checksum for each
+     * fragment, so only the byte has to change here. */
+    ip[8]--;
     int nf = tr_frag4_mbufs(e->mp, ip, ip_len, egress->mtu, frag_id, frag_m,
                             TR_FRAG_MAX_OUT);
 
@@ -2739,8 +2768,11 @@ static void l3_forward4(struct tr_engine *e, int worker,
     }
     if (fib_lookup_cached(e, worker, rt, &dst, &res) ||
         res.route->if_slot < 0) {
-        send_icmp4_error(e, worker, rt, if_slot, m, l3off,
-                         ICMP_DEST_UNREACH, 0, 0);
+        /* RFC 1812: an ICMP error must not be sent for a multicast
+         * destination. */
+        if (!tr_ip_is_multicast(&dst))
+            send_icmp4_error(e, worker, rt, if_slot, m, l3off,
+                             ICMP_DEST_UNREACH, 0, 0);
         stats_drop_reason(e, worker, if_slot, TR_DROP_NO_ROUTE);
         rte_pktmbuf_free(m);
         return;
@@ -2768,7 +2800,7 @@ static void l3_forward4(struct tr_engine *e, int worker,
             return;
         }
         next_hop = res.route->has_via ? res.route->via : dst;
-        forward4_fragment(e, worker, rt, if_slot, egress, m, ip, ip_len,
+        forward4_fragment(e, worker, rt, if_slot, egress, m, p, ip_len,
                           &next_hop);
         return;
     }
@@ -2822,8 +2854,12 @@ static void l3_forward6(struct tr_engine *e, int worker,
     }
     if (fib_lookup_cached(e, worker, rt, &dst, &res) ||
         res.route->if_slot < 0) {
-        send_icmp6_error(e, worker, rt, if_slot, m, l3off,
-                         ICMPV6_DEST_UNREACH, 0, 0);
+        /* RFC 4443 section 2.4 (e): no ICMPv6 error for a packet destined to
+         * a multicast address.  Without this the router answered every MLD
+         * report it saw on a shared segment with "destination unreachable". */
+        if (!tr_ip_is_multicast(&dst))
+            send_icmp6_error(e, worker, rt, if_slot, m, l3off,
+                             ICMPV6_DEST_UNREACH, 0, 0);
         stats_drop_reason(e, worker, if_slot, TR_DROP_NO_ROUTE);
         rte_pktmbuf_free(m);
         return;
@@ -2841,7 +2877,11 @@ static void l3_forward6(struct tr_engine *e, int worker,
         rte_pktmbuf_free(m);
         return;
     }
-    if (plen > egress->mtu) {
+    /* The egress MTU limits the whole IPv6 packet (40 byte header plus the
+     * payload), not just the payload: comparing plen alone let a packet
+     * mtu-39..mtu bytes long pass this check and then be dropped silently by
+     * l2_emit(), without the ICMPv6 Packet Too Big a sender needs. */
+    if (40u + plen > egress->mtu) {
         send_icmp6_error(e, worker, rt, if_slot, m, l3off,
                          ICMPV6_PACKET_TOO_BIG, 0, egress->mtu);
         stats_drop_reason(e, worker, if_slot, TR_DROP_MTU);
@@ -2932,11 +2972,13 @@ static void l3_ingress(struct tr_engine *e, int worker,
             memcpy(&dst.u.v4, ip + 16, 4);
             if (frag_off || more) {
                 struct tr_reasm_out out = {0};
+                pthread_spin_lock(&e->reasm_lock[worker]);
                 int rc = tr_reasm4_input_mbuf(
                     &e->reasm[worker], if_slot, &src, &dst,
                     (uint16_t)(ip[4] << 8 | ip[5]), ip[9], ip, ihl, frag_off,
                     more, ip + ihl, total - ihl, pkt_now(e, worker), e->mp,
                     ETH_HLEN, &out);
+                pthread_spin_unlock(&e->reasm_lock[worker]);
                 if (rc == 1) {
                     reasm_output(e, worker, rt, if_slot, &out);
                 } else if (rc < 0) {
@@ -2990,11 +3032,13 @@ static void l3_ingress(struct tr_engine *e, int worker,
             dst.family = TR_AF_INET6;
             memcpy(&src.u.v6, ip + 8, 16);
             memcpy(&dst.u.v6, ip + 24, 16);
+            pthread_spin_lock(&e->reasm_lock[worker]);
             int rc = tr_reasm6_input_mbuf(&e->reasm[worker], if_slot, &src,
                                           &dst, id, nh, ip, 40, frag_off, more,
                                           ip + 48, plen - 8,
                                           pkt_now(e, worker), e->mp, ETH_HLEN,
                                           &out);
+            pthread_spin_unlock(&e->reasm_lock[worker]);
             if (rc == 1)
                 reasm_output(e, worker, rt, if_slot, &out);
             else if (rc < 0 && if_slot_stats_valid(e, worker, if_slot))
@@ -3385,8 +3429,14 @@ void tr_engine_housekeeping(struct tr_engine *e, uint64_t now_ms)
     tr_neigh_expire(&e->neigh4, now);
     tr_neigh_expire(&e->neigh6, now);
     tr_bridge_expire(&e->bridges, now);
-    for (int i = 0; i < e->workers; i++)
+    /* A worker can be assembling into its own table while this runs, and
+     * expiry frees the entry's mbuf: serialise per worker so the control
+     * thread cannot free memory the worker is writing into. */
+    for (int i = 0; i < e->workers; i++) {
+        pthread_spin_lock(&e->reasm_lock[i]);
         tr_reasm_expire(&e->reasm[i], now);
+        pthread_spin_unlock(&e->reasm_lock[i]);
+    }
     dirty = expire_dynamic(e, now);
     process_ra_events(e, &dirty);
     if (dirty)

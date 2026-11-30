@@ -698,7 +698,7 @@ static void route_help(FILE *f)
             "Static routes\n\n"
             "Syntax:\n"
             "  set protocols static route <prefix> via <next-hop>\n"
-            "  delete protocols static route <prefix>\n\n"
+            "  delete protocols static route <prefix> [vrf <name>]\n\n"
             "  <prefix>   IPv4 or IPv6 CIDR (e.g. 0.0.0.0/0, 10.0.0.0/8,\n"
             "             ::/0, 2001:db8:ffff::/48)\n"
             "  <next-hop> must be the same address family; it is resolved\n"
@@ -836,7 +836,7 @@ static void delete_help(FILE *f)
             "  delete interfaces tunnel <name> address <prefix>\n"
             "  delete interfaces bridge <name>\n"
             "  delete interfaces bridge <name> children <IF name>\n"
-            "  delete protocols static route <prefix>\n\n"
+            "  delete protocols static route <prefix> [vrf <name>]\n\n"
             "Deleting an interface also removes its addresses, VLAN children,\n"
             "and bridge membership.  A deleted eth<N> can be recreated by a\n"
             "later 'set interfaces ethernet ethN ...' when port N is free.\n");

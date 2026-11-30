@@ -645,15 +645,29 @@ static int apply_delete(struct tr_config *cfg, int argc, char **argv,
     if (strcmp(argv[1], "protocols") == 0) {
         if (argc >= 4 && strcmp(argv[2], "static") == 0 &&
             strcmp(argv[3], "route") == 0) {
-            if (argc != 5)
+            /* The same prefix can exist in the global table and in several
+             * VRFs, so the VRF has to take part in the match; otherwise a
+             * VRF route could never be deleted while a global one existed. */
+            int vrf = -1;
+            if (argc == 7) {
+                if (strcmp(argv[5], "vrf") != 0)
+                    return errf(err, errlen, "expected 'vrf <name>'");
+                struct tr_vrf *v = tr_config_find_vrf(cfg, argv[6]);
+                if (!v)
+                    return errf(err, errlen, "unknown VRF '%s'", argv[6]);
+                vrf = (int)(v - cfg->vrfs);
+            } else if (argc != 5) {
                 return errf(err, errlen,
-                            "delete protocols static route <prefix>");
+                            "delete protocols static route <prefix> "
+                            "[vrf <name>]");
+            }
             struct tr_prefix prefix;
             if (tr_prefix_parse(argv[4], &prefix))
                 return errf(err, errlen, "invalid route prefix '%s'",
                             argv[4]);
             for (int i = 0; i < cfg->nroutes; i++) {
-                if (cfg->routes[i].prefix.addr.family ==
+                if (cfg->routes[i].vrf == vrf &&
+                    cfg->routes[i].prefix.addr.family ==
                         prefix.addr.family &&
                     cfg->routes[i].prefix.plen == prefix.plen &&
                     tr_ip_equal(&cfg->routes[i].prefix.addr,

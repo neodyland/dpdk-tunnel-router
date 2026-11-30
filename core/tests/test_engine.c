@@ -1632,6 +1632,123 @@ static int test_autoconf(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+/* A SLAAC address has to work on an interface that belongs to a VRF: the
+ * router must answer the upstream gateway's NS for it.  Otherwise inbound
+ * traffic (including EtherIP tunnels whose local-address is that SLAAC
+ * address) stops as soon as the gateway's neighbour cache expires. */
+static int test_vrf_autoconf(struct rte_mempool *mp, struct capture *cap)
+{
+    struct tr_config cfg, env_cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t eth0_mac[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t peer_mac[6] = {0x02, 0, 0, 0, 0, 0x11};
+    struct in6_addr me_ll, peer_ll, all_nodes, prefix, slaac, sn;
+    char expect[96];
+    uint8_t ra[16 + 32 + 8];
+
+    setup_config(&cfg, &env);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces vrf NGN") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 vrf NGN") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address ipv6 autoconf") ==
+          0);
+    CHECK(set_mac(&cfg, "eth0", eth0_mac) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 2,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+    tr_engine_config_copy(e, &env_cfg);
+    int eth0 = tr_config_find_const(&env_cfg, "eth0")->slot;
+
+    tr_ip6_linklocal(eth0_mac, &me_ll);
+    (void)me_ll;
+    inet_pton(AF_INET6, "fe80::2", &peer_ll);
+    inet_pton(AF_INET6, "ff02::1", &all_nodes);
+    inet_pton(AF_INET6, "2001:db8:abcd::", &prefix);
+    /* /64, autonomous, 1800 s router/valid lifetimes (as test_autoconf). */
+    memset(ra, 0, sizeof(ra));
+    ra[0] = 134;
+    ra[4] = 64;
+    ra[6] = 0x07;
+    ra[7] = 0x08;
+    ra[16] = 3;
+    ra[17] = 4;
+    ra[18] = 64;
+    ra[19] = 0x40;
+    ra[22] = 0x0e;
+    ra[23] = 0x10;
+    ra[26] = 0x07;
+    ra[27] = 0x08;
+    memcpy(ra + 32, &prefix, 16);
+    ra[48] = 1;
+    ra[49] = 1;
+    memcpy(ra + 50, peer_mac, 6);
+    uint32_t sum = 0;
+    sum = csum_add(sum, (const uint8_t *)&peer_ll, 16);
+    sum = csum_add(sum, (const uint8_t *)&all_nodes, 16);
+    sum += sizeof(ra);
+    sum += 58;
+    sum = csum_add(sum, ra, sizeof(ra));
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    uint16_t c = (uint16_t)~sum;
+    ra[2] = (uint8_t)(c >> 8);
+    ra[3] = (uint8_t)c;
+    struct rte_mbuf *m =
+        build_ipv6(mp, (uint8_t[6]){0x33, 0x33, 0, 0, 0, 1}, peer_mac,
+                   &peer_ll, &all_nodes, 255, 58, ra, sizeof(ra));
+    CHECK(m != NULL);
+    capture_reset(cap);
+    CHECK(tr_engine_input(e, 0, eth0, m) == 0);
+    tr_engine_housekeeping(e, 0);
+
+    /* The connected route belongs to the per-VRF table... */
+    char *routes = NULL;
+    CHECK(tr_engine_show(e, 3, (char *[]){"route", "vrf", "NGN"}, &routes) ==
+          0);
+    CHECK(strstr(routes, "2001:db8:abcd::/64") != NULL);
+    free(routes);
+
+    /* ...and the address is local, so it shows up at runtime and its NS is
+     * answered. */
+    tr_ip6_from_eui64(&prefix, 64, eth0_mac, &slaac);
+    struct tr_ip slaac_ip = {.family = TR_AF_INET6};
+    slaac_ip.u.v6 = slaac;
+    CHECK(tr_ip_ntop(&slaac_ip, expect, sizeof(expect)) == 0);
+    char *ifaces = NULL;
+    CHECK(tr_engine_show(e, 1, (char *[]){"interfaces"}, &ifaces) == 0);
+    CHECK(strstr(ifaces, expect) != NULL);
+    CHECK(strstr(ifaces, "autoconf") != NULL);
+    free(ifaces);
+
+    tr_ip6_solicited_node(&slaac, &sn);
+    uint8_t sn_mac[6] = {0x33, 0x33, 0xff, 0, 0, 0};
+    sn_mac[3] = slaac.s6_addr[13];
+    sn_mac[4] = slaac.s6_addr[14];
+    sn_mac[5] = slaac.s6_addr[15];
+    struct rte_mbuf *ns = NULL;
+    CHECK(build_ndp_ns(mp, sn_mac, peer_mac, &peer_ll, &sn, &slaac, peer_mac,
+                       &ns) == 0);
+    capture_reset(cap);
+    CHECK(tr_engine_input(e, 0, eth0, ns) == 0);
+    CHECK(cap->n == 1);
+    uint8_t *p = mtod(cap->m[0]);
+    CHECK((p[12] << 8 | p[13]) == 0x86dd);
+    CHECK(p[14 + 6] == 58);
+    CHECK(p[14 + 40] == 136); /* neighbour advertisement */
+    CHECK(memcmp(p + 14 + 40 + 8, &slaac, 16) == 0);
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 
 static int test_vlan_autoconf(struct rte_mempool *mp, struct capture *cap)
 {
@@ -2598,6 +2715,7 @@ int main(void)
     rc |= test_vrf_routes(mp, &cap);
     rc |= test_bridge(mp, &cap);
     rc |= test_autoconf(mp, &cap);
+    rc |= test_vrf_autoconf(mp, &cap);
     rc |= test_ping(mp, &cap);
     rc |= test_ping6(mp, &cap);
     rc |= test_frag_forward(mp, &cap);
