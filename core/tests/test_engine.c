@@ -1215,6 +1215,66 @@ static int test_vlan(struct rte_mempool *mp, struct capture *cap)
     return 0;
 }
 
+static int test_neigh_preserved_on_add(struct rte_mempool *mp,
+                                       struct capture *cap)
+{
+    struct tr_config cfg, env_cfg;
+    struct tr_config_env env;
+    struct tr_engine *e;
+    char err[256];
+    const uint8_t eth0_mac[6] = {0x02, 0, 0, 0, 0, 1};
+    const uint8_t eth1_mac[6] = {0x02, 0, 0, 0, 0, 2};
+    const uint8_t eth2_mac[6] = {0x02, 0, 0, 0, 0, 3};
+    const uint8_t peer_mac[6] = {0x02, 0, 0, 0, 0, 0xbb};
+
+    setup_config(&cfg, &env);
+    env.n_ports = 3;
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth0 port 0") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth0 address 192.0.2.1/24") == 0);
+    CHECK(test_apply_ok(&cfg, &env, "set interfaces ethernet eth1 port 1") == 0);
+    CHECK(test_apply_ok(&cfg, &env,
+                        "set interfaces ethernet eth1 address 198.51.100.1/24") == 0);
+    CHECK(set_mac(&cfg, "eth0", eth0_mac) == 0);
+    CHECK(set_mac(&cfg, "eth1", eth1_mac) == 0);
+    e = tr_engine_create(&(struct tr_engine_params){.n_ports = 3,
+                                                    .workers = 1,
+                                                    .mp = mp},
+                         err, sizeof(err));
+    CHECK(e != NULL);
+    tr_engine_set_tx(e, capture_tx, cap);
+    CHECK(tr_engine_apply(e, &cfg, err, sizeof(err)) == 0);
+    tr_engine_config_copy(e, &env_cfg);
+    int eth1 = tr_config_find_const(&env_cfg, "eth1")->slot;
+
+    struct in_addr spa, tpa;
+    inet_pton(AF_INET, "198.51.100.2", &spa);
+    inet_pton(AF_INET, "198.51.100.1", &tpa);
+    struct rte_mbuf *arp =
+        build_arp(mp, eth1_mac, peer_mac, 2, peer_mac, &spa, eth1_mac, &tpa);
+    CHECK(arp != NULL);
+    CHECK(tr_engine_input(e, 0, eth1, arp) == 0);
+    char *before = NULL;
+    CHECK(tr_engine_show(e, 1, (char *[]){"neighbors"}, &before) == 0);
+    CHECK(strstr(before, "198.51.100.2") != NULL);
+    CHECK(strstr(before, "reachable") != NULL);
+
+    struct tr_config next;
+    tr_config_copy(&next, &env_cfg);
+    CHECK(test_apply_ok(&next, &env, "set interfaces ethernet eth2 port 2") == 0);
+    CHECK(set_mac(&next, "eth2", eth2_mac) == 0);
+    CHECK(tr_engine_apply(e, &next, err, sizeof(err)) == 0);
+    char *after = NULL;
+    CHECK(tr_engine_show(e, 1, (char *[]){"neighbors"}, &after) == 0);
+    CHECK(strstr(after, "198.51.100.2") != NULL);
+    CHECK(strstr(after, "reachable") != NULL);
+    free(before);
+    free(after);
+    capture_reset(cap);
+    tr_engine_destroy(e);
+    return 0;
+}
+
 static int test_local_many(struct rte_mempool *mp, struct capture *cap)
 {
     struct tr_config cfg, env_cfg;
@@ -2452,6 +2512,7 @@ int main(void)
     rc |= test_vlan_autoconf(mp, &cap);
     rc |= test_qinq(mp, &cap);
     rc |= test_local_many(mp, &cap);
+    rc |= test_neigh_preserved_on_add(mp, &cap);
     rc |= test_bridge(mp, &cap);
     rc |= test_autoconf(mp, &cap);
     rc |= test_ping(mp, &cap);

@@ -823,6 +823,35 @@ void tr_engine_config_env(struct tr_engine *e, struct tr_config_env *env)
     env->port_names = NULL;
 }
 
+static bool topology_compatible(const struct tr_config *old,
+                                const struct tr_config *newcfg)
+{
+    for (int i = 0; i < TR_MAX_IFACES; i++) {
+        const struct tr_iface *o = &old->ifaces[i];
+        const struct tr_iface *n = &newcfg->ifaces[i];
+        if (!o->present && n->present)
+            continue; /* additive change: keep learned state */
+        if (o->present != n->present)
+            return false;
+        if (!o->present)
+            continue;
+        if (o->kind != n->kind || o->port_id != n->port_id ||
+            o->parent != n->parent || o->vlan_id != n->vlan_id ||
+            o->vlan_outer != n->vlan_outer || o->bridge != n->bridge ||
+            memcmp(o->mac, n->mac, 6) != 0)
+            return false;
+        if (o->kind == TR_IF_BRIDGE) {
+            if (o->nchildren != n->nchildren)
+                return false;
+            for (int c = 0; c < o->nchildren; c++) {
+                if (o->children[c] != n->children[c])
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 int tr_engine_apply(struct tr_engine *e, const struct tr_config *cfg,
                     char *err, size_t errlen)
 {
@@ -834,14 +863,18 @@ int tr_engine_apply(struct tr_engine *e, const struct tr_config *cfg,
     pthread_rwlock_wrlock(&e->rt_lock);
     runtime_pause(e);
     old = e->rt;
+    bool clear_state = !old || !topology_compatible(&old->cfg, cfg);
     e->rt = nr;
     atomic_store_explicit(&e->rt_fast, nr, memory_order_release);
-    /* No packet reader can observe the old runtime or these tables while
-     * rt_updating is set and rt_active is zero. */
-    tr_neigh_clear(&e->neigh4);
-    tr_neigh_clear(&e->neigh6);
-    for (int i = 0; i < TR_MAX_IFACES; i++)
-        tr_bridge_clear(&e->bridges, i);
+    /* Adding eth2/tun2 must not discard a working neighbour or bridge entry
+     * on eth1.  Only a change/removal of an existing interface invalidates
+     * the learned tables. */
+    if (clear_state) {
+        tr_neigh_clear(&e->neigh4);
+        tr_neigh_clear(&e->neigh6);
+        for (int i = 0; i < TR_MAX_IFACES; i++)
+            tr_bridge_clear(&e->bridges, i);
+    }
     runtime_resume(e);
     pthread_rwlock_unlock(&e->rt_lock);
     runtime_free(old);
